@@ -10,8 +10,18 @@ import {
   evaluateMeleeArcHit,
   evaluateSphereAoE,
   getAttackSpec,
+  getKitDamageMultiplier,
+  getKitRangeMultiplier,
 } from '../shared/combat.js';
-import { AttackKind, MAX_HARD_SPEED, PLAYER_RADIUS } from '../shared/constants.js';
+import {
+  AttackKind,
+  CURSOR_COSMETICS,
+  CURSOR_KITS,
+  CursorStyleId,
+  MAX_HARD_SPEED,
+  PLAYER_RADIUS,
+  getCursorKit,
+} from '../shared/constants.js';
 
 const arena = getArenaData();
 const origin = { x: 0, y: 1.5, z: 0 };
@@ -284,5 +294,57 @@ describe('combat: destructible hits', () => {
     expect(tapHits.length).toBeGreaterThanOrEqual(1);
     expect(tapHits.length).toBeLessThanOrEqual(6);
     expect(fullHits.length).toBeGreaterThan(tapHits.length * 2);
+  });
+});
+
+describe('combat: 6 cursor kits', () => {
+  it('defines matching kits and shop specs for all 6 cursors', () => {
+    expect(CURSOR_KITS).toHaveLength(6);
+    expect(CURSOR_COSMETICS).toHaveLength(6);
+    for (let id = 0; id < 6; id++) {
+      expect(getCursorKit(id).id).toBe(id);
+      expect(CURSOR_COSMETICS[id].id).toBe(id);
+      expect(CURSOR_COSMETICS[id].perks.length).toBeGreaterThanOrEqual(2);
+    }
+    expect(getAttackSpec(AttackKind.LaserBeam).kind).toBe(AttackKind.LaserBeam);
+  });
+
+  it('scales LMB, RMB, and reach per cursor kit', () => {
+    const classic = getCursorKit(CursorStyleId.Classic);
+    const robot = getCursorKit(CursorStyleId.Robot);
+    const flame = getCursorKit(CursorStyleId.Flame);
+    const laser = getCursorKit(CursorStyleId.Laser);
+    const electric = getCursorKit(CursorStyleId.Electric);
+    const katana = getCursorKit(CursorStyleId.Katana);
+
+    // Mecha Overlord: +25 shield, +10% RMB, -10% LMB
+    expect(robot.spawnShieldHp).toBe(25);
+    expect(computeAttackDamage(AttackKind.Slash1, 0, 0, robot)).toBeLessThan(
+      computeAttackDamage(AttackKind.Slash1, 0, 0, classic)
+    );
+    expect(computeAttackDamage(AttackKind.FlashWave, 0, 1, robot)).toBeGreaterThan(
+      computeAttackDamage(AttackKind.FlashWave, 0, 1, classic)
+    );
+
+    // Solar Inferno: +15% LMB, 5 DPS aura
+    expect(flame.auraDps).toBe(5);
+    expect(flame.auraRadius).toBeGreaterThan(4);
+    expect(computeAttackDamage(AttackKind.Slash1, 0, 0, flame)).toBe(Math.round(24 * 1.15));
+
+    // Prism Hyper-Laser: LMB disabled, continuous laser beam
+    expect(laser.lmbDisabled).toBe(true);
+    expect(laser.rmbMode).toBe('laser');
+    expect(computeAttackDamage(AttackKind.LaserBeam, 0, 0, laser)).toBe(4);
+
+    // Thunder Volt: +10% speed, +1 dash, chain lightning, -10% direct dmg
+    expect(electric.speedMult).toBeCloseTo(1.1, 6);
+    expect(electric.bonusDashes).toBe(1);
+    expect(electric.chainLightningPct).toBeCloseTo(0.35, 6);
+    expect(getKitDamageMultiplier(AttackKind.Slash1, electric)).toBeCloseTo(0.9, 6);
+
+    // Ronin Katana: +25% LMB dmg & reach, dual slash, no FlashWave
+    expect(katana.rmbMode).toBe('slash');
+    expect(getKitRangeMultiplier(AttackKind.Slash1, katana)).toBeCloseTo(1.25, 6);
+    expect(computeAttackDamage(AttackKind.Slash1, 0, 0, katana)).toBe(Math.round(24 * 1.25));
   });
 });

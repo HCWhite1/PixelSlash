@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { raycastArenaSurface } from '../../../shared/arena.js';
 import { ARENA_HALF_EXTENT, AttackKind, CORE_EXPLOSION_RADIUS } from '../../../shared/constants.js';
 import type { AttackVfxPayload } from '../types.js';
 import {
@@ -1602,7 +1603,12 @@ export class VfxSystem {
   }
 
   /** streak >= 7 (PLASMA OVERDRIVE) switches the attack flames to cyan/magenta plasma. */
-  spawnAttack(p: AttackVfxPayload, streak = 0, cursorStyle?: number): void {
+  spawnAttack(
+    p: AttackVfxPayload,
+    streak = 0,
+    cursorStyle?: number,
+    brokenMask?: Uint8Array | readonly boolean[]
+  ): void {
     const rawStyle = cursorStyle ?? p.cursorStyle ?? 0;
     const style = rawStyle >= 0 && rawStyle < 6 ? rawStyle | 0 : 0;
     const isWorld = p.kind === AttackKind.WorldSlash;
@@ -1743,6 +1749,36 @@ export class VfxSystem {
         }
         if (style > 0) this.spawnStyleWorld(style, ox, oy, oz, fx, fy, fz);
         break;
+      }
+      case AttackKind.LaserBeam: {
+        // Continuous Prism Hyper-Laser beam (10 Hz stream, 0.14s lifetime bridges seamlessly)
+        const maxRange = 30;
+        const surfHit = raycastArenaSurface(
+          { x: ox, y: oy, z: oz },
+          { x: fx, y: fy, z: fz },
+          maxRange,
+          brokenMask
+        );
+        const dist = surfHit ? Math.max(0.9, surfHit.dist) : maxRange;
+        this.frameOf(fx, fy, fz);
+        const startOffset = p.isLocal ? 0.65 : 0.45;
+        const sideOffset = p.isLocal ? 0.24 : 0;
+        const downOffset = p.isLocal ? -0.16 : -0.05;
+        const sx = ox + fx * startOffset + this.fr[0] * sideOffset;
+        const sy = oy + fy * startOffset + downOffset;
+        const sz = oz + fz * startOffset + this.fr[2] * sideOffset;
+        const ex = ox + fx * dist;
+        const ey = oy + fy * dist;
+        const ez = oz + fz * dist;
+        this.spawnPixelBeam(sx, sy, sz, ex, ey, ez, 0.14, 0.14, 0xffffff, STYLE_PRIMARY[3]);
+        this.spawnPixelBeam(sx, sy, sz, ex, ey, ez, 0.085, 0.14, 0x00f5ff, STYLE_SECONDARY[3]);
+        // Muzzle flare & impact melt sparks
+        this.burst(ex, ey, ez, surfHit ? 7 : 3, 5.5, 2.2, STYLE_PRIMARY[3], 0.22, 0.085);
+        if (surfHit) {
+          this.spawnVoxel(ex, ey, ez, 0, 0, 0, 0.13, 0.28, 2.2, 1.5, 2.2);
+          this.burst(ex, ey, ez, 4, 4, 1.5, 0x00f5ff, 0.18, 0.07);
+        }
+        return;
       }
       default:
         this.spawnArc(ox, oy - 0.1, oz, fx, fy, fz, -0.5, false, -1.9, 1.9, 1.0, 0.26, c, 0, 2.1);

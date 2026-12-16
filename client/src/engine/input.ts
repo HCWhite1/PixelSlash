@@ -1,4 +1,4 @@
-import { AttackKind, WORLD_SLASH_CHARGE_S } from '../../../shared/constants.js';
+import { AttackKind, CursorRmbMode, WORLD_SLASH_CHARGE_S } from '../../../shared/constants.js';
 import type { MoveInput } from '../../../shared/physics.js';
 import { wrapAngle } from '../../../shared/protocol.js';
 import type { GameSettings } from '../types.js';
@@ -17,6 +17,7 @@ export interface InputFrameState {
   rmbCharge: number;
   worldSlashCharge: number;
   isWorldSlashCharging: boolean;
+  isLaserFiring: boolean;
 }
 
 export interface QueuedRmbAttack {
@@ -49,14 +50,21 @@ export class InputManager {
   private dashPressedEdge = false;
   private slidePressedEdge = false;
 
+  // Active cursor kit input overrides
+  private lmbDisabled = false;
+  private rmbMode: CursorRmbMode = 'flashwave';
+
   // LMB 3-hit combo & buffer
   private lmbHeld = false;
   private lmbBufferUntilMs = 0;
   private comboStep = 0;
   private lastSlashMs = -10000;
 
-  // RMB charge -> FlashWave or 5s World Slash on release
+  // RMB charge -> FlashWave, continuous Laser, dual-hand Slash, or 5s World Slash
   private rmbHeld = false;
+  private rmbSlashBufferUntilMs = 0;
+  private rmbComboStep = 1;
+  private lastRmbSlashMs = -10000;
   private rmbCharge = 0;
   private rmbReleasedCharge: number | null = null;
   private rmbReleaseBufferUntilMs = 0;
@@ -144,6 +152,22 @@ export class InputManager {
     }
   }
 
+  public setKitMode(lmbDisabled: boolean, rmbMode: CursorRmbMode): void {
+    this.lmbDisabled = lmbDisabled;
+    this.rmbMode = rmbMode;
+    if (lmbDisabled) {
+      this.lmbBufferUntilMs = 0;
+    }
+    if (rmbMode !== 'flashwave' && !this.worldSlashCharging) {
+      this.rmbCharge = 0;
+      this.rmbReleasedCharge = null;
+      this.rmbReleaseBufferUntilMs = 0;
+    }
+    if (rmbMode !== 'slash') {
+      this.rmbSlashBufferUntilMs = 0;
+    }
+  }
+
   public resetInputState(): void {
     this.keysDown.clear();
     this.jumpPressedEdge = false;
@@ -152,6 +176,7 @@ export class InputManager {
     this.lmbHeld = false;
     this.lmbBufferUntilMs = 0;
     this.rmbHeld = false;
+    this.rmbSlashBufferUntilMs = 0;
     this.rmbCharge = 0;
     this.rmbReleasedCharge = null;
     this.rmbReleaseBufferUntilMs = 0;
@@ -175,8 +200,11 @@ export class InputManager {
           this.worldSlashCharge = Math.min(1, this.worldSlashCharge + dt / WORLD_SLASH_CHARGE_S);
           this.rmbCharge = this.worldSlashCharge;
         }
-      } else {
+      } else if (this.rmbMode === 'flashwave') {
         this.rmbCharge = Math.min(1, this.rmbCharge + dt / RMB_CHARGE_DURATION_S);
+        this.worldSlashCharge = 0;
+      } else {
+        this.rmbCharge = 0;
         this.worldSlashCharge = 0;
       }
     } else if (!this.rmbHeld) {
@@ -210,11 +238,22 @@ export class InputManager {
     return this.worldSlashCharging;
   }
 
+  public isLaserFiring(): boolean {
+    return (
+      this.active &&
+      this.pointerLocked &&
+      this.rmbHeld &&
+      !this.worldSlashCharging &&
+      this.rmbMode === 'laser'
+    );
+  }
+
   public getFrameState(): InputFrameState {
     return {
       rmbCharge: this.rmbCharge,
       worldSlashCharge: this.worldSlashCharge,
       isWorldSlashCharging: this.worldSlashCharging,
+      isLaserFiring: this.isLaserFiring(),
     };
   }
 
@@ -256,7 +295,7 @@ export class InputManager {
   }
 
   public hasPendingLmb(nowMs: number): boolean {
-    if (!this.active || !this.pointerLocked) return false;
+    if (!this.active || !this.pointerLocked || this.lmbDisabled) return false;
     return this.lmbHeld || nowMs <= this.lmbBufferUntilMs;
   }
 
@@ -273,6 +312,28 @@ export class InputManager {
     this.comboStep = (this.comboStep + 1) % 3;
     this.lastSlashMs = nowMs;
     this.lmbBufferUntilMs = 0;
+    return kind;
+  }
+
+  public hasPendingRmbSlash(nowMs: number): boolean {
+    if (!this.active || !this.pointerLocked) return false;
+    if (this.worldSlashCharging || this.rmbMode !== 'slash') return false;
+    return this.rmbHeld || nowMs <= this.rmbSlashBufferUntilMs;
+  }
+
+  public consumeRmbSlash(nowMs: number): AttackKind {
+    if (nowMs - this.lastRmbSlashMs > COMBO_RESET_MS) {
+      this.rmbComboStep = 1;
+    }
+    const kind =
+      this.rmbComboStep === 0
+        ? AttackKind.Slash1
+        : this.rmbComboStep === 1
+          ? AttackKind.Slash2
+          : AttackKind.Slash3;
+    this.rmbComboStep = (this.rmbComboStep + 1) % 3;
+    this.lastRmbSlashMs = nowMs;
+    this.rmbSlashBufferUntilMs = 0;
     return kind;
   }
 
@@ -437,13 +498,18 @@ export class InputManager {
     const nowMs = performance.now();
     if (e.button === 0) {
       this.lmbHeld = true;
-      this.lmbBufferUntilMs = nowMs + LMB_BUFFER_MS;
+      if (!this.lmbDisabled) {
+        this.lmbBufferUntilMs = nowMs + LMB_BUFFER_MS;
+      }
     } else if (e.button === 2) {
       e.preventDefault();
       this.rmbHeld = true;
       this.rmbCharge = 0;
       this.worldSlashCharge = 0;
       this.worldSlashCharging = this.worldSlashAvailable;
+      if (!this.worldSlashCharging && this.rmbMode === 'slash') {
+        this.rmbSlashBufferUntilMs = nowMs + LMB_BUFFER_MS;
+      }
     }
   };
 
@@ -459,7 +525,7 @@ export class InputManager {
             this.worldSlashReleaseBufferUntilMs = nowMs + 240;
           }
           // Released early (< 0.99): cancel gracefully without firing so orb stays intact
-        } else {
+        } else if (this.rmbMode === 'flashwave') {
           this.rmbReleasedCharge = this.rmbCharge;
           this.rmbReleaseBufferUntilMs = nowMs + 180;
         }

@@ -1465,6 +1465,8 @@ export interface ViewModelInput {
   worldSlashCharge?: number;
   /** CursorStyleId of the equipped cosmetic (omit to keep the style set with setStyle()). */
   cursorStyle?: number;
+  /** True while Prism Hyper-Laser continuous RMB beam is firing. */
+  laserFiring?: boolean;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -1666,6 +1668,17 @@ export class CursorViewModel {
     if (c > 0.05) {
       tx += (Math.random() - 0.5) * 0.006 * c;
       ty += (Math.random() - 0.5) * 0.006 * c;
+    }
+    if (inp.laserFiring) {
+      // Prism Hyper-Laser recoil lock & overdrive shimmer
+      tx -= 0.08;
+      ty += 0.03;
+      tz -= 0.14;
+      trx -= 0.08;
+      ts += 0.09;
+      tx += (Math.random() - 0.5) * 0.009;
+      ty += (Math.random() - 0.5) * 0.009;
+      this.atkFlash = Math.max(this.atkFlash, 0.35);
     }
     // WORLD SLASH power-up: the blade levitates in toward centre-right, rises like an ultimate cleave,
     // swells and (below, post-smoothing) vibrates harder as the 5s charge completes
@@ -2105,6 +2118,8 @@ export class RemoteCursorAvatar {
   private phase: number;
   private aura: FlameAura | null = null;
   private voidAura: VoidAura | null = null;
+  private fireZoneRing: THREE.Mesh | null = null;
+  private fireZoneMat: THREE.MeshBasicMaterial | null = null;
   private haloSpin = 0;
   private styleId = 0;
   private wsE = 0;
@@ -2234,6 +2249,30 @@ export class RemoteCursorAvatar {
 
     // streak aura: flame cluster riding the cursor outline + halo at INFERNO and above
     const eternalFlame = this.styleId === 2;
+    if (eternalFlame) {
+      if (!this.fireZoneRing) {
+        const ringGeo = new THREE.RingGeometry(6.22, 6.5, 28);
+        this.fireZoneMat = new THREE.MeshBasicMaterial({
+          color: 0xff5a12,
+          transparent: true,
+          opacity: 0.36,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+        });
+        this.fireZoneRing = new THREE.Mesh(ringGeo, this.fireZoneMat);
+        this.fireZoneRing.rotation.x = -Math.PI / 2;
+        this.root.add(this.fireZoneRing);
+      }
+      this.fireZoneRing.visible = true;
+      this.fireZoneRing.position.y = -(HOVER + half + bob) + 0.08;
+      this.fireZoneRing.rotation.z = nowSec * 0.85;
+      if (this.fireZoneMat) {
+        this.fireZoneMat.opacity = 0.28 + 0.14 * Math.sin(nowSec * 5.2 + this.phase);
+      }
+    } else if (this.fireZoneRing) {
+      this.fireZoneRing.visible = false;
+    }
     if (flameLevel >= 1 || eternalFlame || hasWs) {
       if (!this.aura) {
         this.aura = new FlameAura(10, -1, false);
@@ -2271,6 +2310,10 @@ export class RemoteCursorAvatar {
   dispose(): void {
     this.aura?.dispose();
     this.voidAura?.dispose();
+    if (this.fireZoneRing) {
+      this.fireZoneRing.geometry.dispose();
+      this.fireZoneMat?.dispose();
+    }
     this.rig.dispose();
     this.plate.dispose();
   }

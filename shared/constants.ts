@@ -105,6 +105,7 @@ export const enum AttackKind {
   FlashSlam = 5,
   FlashNova = 6,
   WorldSlash = 7,
+  LaserBeam = 8,
 }
 
 export const enum PickupKind {
@@ -121,21 +122,240 @@ export const enum CursorStyleId {
   Katana = 5,
 }
 
+export type CursorRmbMode = 'flashwave' | 'laser' | 'slash';
+
+export interface CursorKit {
+  readonly id: CursorStyleId;
+  readonly lmbDamageMult: number;
+  readonly rmbDamageMult: number;
+  readonly lmbRangeMult: number;
+  readonly lmbCooldownMult: number;
+  readonly spawnShieldHp: number;
+  readonly auraDps: number;
+  readonly auraRadius: number;
+  readonly speedMult: number;
+  readonly bonusDashes: number;
+  readonly lmbDisabled: boolean;
+  readonly rmbMode: CursorRmbMode;
+  readonly chainLightningRange: number;
+  readonly chainLightningPct: number;
+}
+
+export const CURSOR_KITS: readonly CursorKit[] = [
+  {
+    id: CursorStyleId.Classic,
+    lmbDamageMult: 1.0,
+    rmbDamageMult: 1.0,
+    lmbRangeMult: 1.0,
+    lmbCooldownMult: 1.0,
+    spawnShieldHp: 0,
+    auraDps: 0,
+    auraRadius: 0,
+    speedMult: 1.0,
+    bonusDashes: 0,
+    lmbDisabled: false,
+    rmbMode: 'flashwave',
+    chainLightningRange: 0,
+    chainLightningPct: 0,
+  },
+  {
+    id: CursorStyleId.Robot,
+    lmbDamageMult: 0.9,
+    rmbDamageMult: 1.1,
+    lmbRangeMult: 1.0,
+    lmbCooldownMult: 1.0,
+    spawnShieldHp: 25,
+    auraDps: 0,
+    auraRadius: 0,
+    speedMult: 1.0,
+    bonusDashes: 0,
+    lmbDisabled: false,
+    rmbMode: 'flashwave',
+    chainLightningRange: 0,
+    chainLightningPct: 0,
+  },
+  {
+    id: CursorStyleId.Flame,
+    lmbDamageMult: 1.15,
+    rmbDamageMult: 1.0,
+    lmbRangeMult: 1.0,
+    lmbCooldownMult: 1.0,
+    spawnShieldHp: 0,
+    auraDps: 5,
+    auraRadius: 6.5,
+    speedMult: 1.0,
+    bonusDashes: 0,
+    lmbDisabled: false,
+    rmbMode: 'flashwave',
+    chainLightningRange: 0,
+    chainLightningPct: 0,
+  },
+  {
+    id: CursorStyleId.Laser,
+    lmbDamageMult: 1.0,
+    rmbDamageMult: 1.0,
+    lmbRangeMult: 1.0,
+    lmbCooldownMult: 1.0,
+    spawnShieldHp: 0,
+    auraDps: 0,
+    auraRadius: 0,
+    speedMult: 1.0,
+    bonusDashes: 0,
+    lmbDisabled: true,
+    rmbMode: 'laser',
+    chainLightningRange: 0,
+    chainLightningPct: 0,
+  },
+  {
+    id: CursorStyleId.Electric,
+    lmbDamageMult: 0.9,
+    rmbDamageMult: 0.9,
+    lmbRangeMult: 1.0,
+    lmbCooldownMult: 1.0,
+    spawnShieldHp: 0,
+    auraDps: 0,
+    auraRadius: 0,
+    speedMult: 1.1,
+    bonusDashes: 1,
+    lmbDisabled: false,
+    rmbMode: 'flashwave',
+    chainLightningRange: 9.0,
+    chainLightningPct: 0.35,
+  },
+  {
+    id: CursorStyleId.Katana,
+    lmbDamageMult: 1.25,
+    rmbDamageMult: 1.0,
+    lmbRangeMult: 1.25,
+    lmbCooldownMult: 0.55,
+    spawnShieldHp: 0,
+    auraDps: 0,
+    auraRadius: 0,
+    speedMult: 1.0,
+    bonusDashes: 0,
+    lmbDisabled: false,
+    rmbMode: 'slash',
+    chainLightningRange: 0,
+    chainLightningPct: 0,
+  },
+];
+
+export function getCursorKit(styleId: number): CursorKit {
+  const idx = styleId >= 0 && styleId < CURSOR_KITS.length ? styleId : 0;
+  return CURSOR_KITS[idx];
+}
+
+export interface CursorPerk {
+  readonly kind: 'buff' | 'special' | 'tradeoff';
+  readonly text: string;
+}
+
 export interface CursorCosmetic {
   readonly id: CursorStyleId;
   readonly name: string;
+  readonly role: string;
   readonly desc: string;
+  readonly lore: string;
   readonly cost: number;
   readonly badgeColor: string;
+  readonly statBars: {
+    readonly melee: number;
+    readonly ranged: number;
+    readonly mobility: number;
+    readonly defense: number;
+  };
+  readonly perks: readonly CursorPerk[];
 }
 
 export const CURSOR_COSMETICS: readonly CursorCosmetic[] = [
-  { id: CursorStyleId.Classic, name: 'PIXEL CLASSIC', desc: 'Original cyber cursor-blade + neon slash arcs', cost: 0, badgeColor: '#f8fafc' },
-  { id: CursorStyleId.Robot, name: 'MECHA OVERLORD', desc: 'Articulated mech drone + holo matrix rail-grid VFX', cost: 3, badgeColor: '#38bdf8' },
-  { id: CursorStyleId.Flame, name: 'SOLAR INFERNO', desc: 'Molten obsidian flame-blade + firestorm & magma VFX', cost: 5, badgeColor: '#ff6b00' },
-  { id: CursorStyleId.Laser, name: 'PRISM HYPER-LASER', desc: 'Spinning crystal emitter + razor pixel laser beams', cost: 8, badgeColor: '#ff2a85' },
-  { id: CursorStyleId.Electric, name: 'THUNDER VOLT', desc: '3D pixel thunderbolt + jagged forked lightning VFX', cost: 10, badgeColor: '#38e8ff' },
-  { id: CursorStyleId.Katana, name: 'RONIN KATANA', desc: 'Curved cyber-katana + anime iaijutsu cuts & sakura', cost: 15, badgeColor: '#ff2a85' },
+  {
+    id: CursorStyleId.Classic,
+    name: 'PIXEL CLASSIC',
+    role: 'BALANCED ALL-ROUNDER',
+    desc: 'Standard cyber cursor-blade with balanced melee & ranged Flash Wave.',
+    lore: '"Forged from pure neon silicon. Reliable in every arena duel."',
+    cost: 0,
+    badgeColor: '#f8fafc',
+    statBars: { melee: 65, ranged: 65, mobility: 65, defense: 55 },
+    perks: [
+      { kind: 'special', text: 'Standard 3-Hit Slash Combo & Charged Flash Wave' },
+      { kind: 'buff', text: 'Zero downsides — balanced damage, reach & agility' },
+    ],
+  },
+  {
+    id: CursorStyleId.Robot,
+    name: 'MECHA OVERLORD',
+    role: 'ARMORED RAIL-BRUISER',
+    desc: 'Spawns with +25 HP Shield & +10% RMB damage, -10% LMB damage.',
+    lore: '"Plated in titanium matrix armor with overclocked rail capacitors."',
+    cost: 3,
+    badgeColor: '#38bdf8',
+    statBars: { melee: 56, ranged: 78, mobility: 60, defense: 92 },
+    perks: [
+      { kind: 'buff', text: 'Spawn Shield: +25 Overhealth HP on every spawn (125 HP)' },
+      { kind: 'buff', text: '+10% RMB Flash Wave damage' },
+      { kind: 'tradeoff', text: '-10% LMB melee slash damage' },
+    ],
+  },
+  {
+    id: CursorStyleId.Flame,
+    name: 'SOLAR INFERNO',
+    role: 'CLOSE-RANGE PYRO',
+    desc: '+15% LMB melee damage + passive 5 DPS Burning Aura (6.5m radius).',
+    lore: '"Tempered inside a plasma furnace. Standing close is fatal."',
+    cost: 5,
+    badgeColor: '#ff6b00',
+    statBars: { melee: 84, ranged: 65, mobility: 65, defense: 60 },
+    perks: [
+      { kind: 'buff', text: '+15% LMB melee slash damage' },
+      { kind: 'special', text: 'Flame Aura: passively burns nearby foes for 5 DPS (6.5m)' },
+    ],
+  },
+  {
+    id: CursorStyleId.Laser,
+    name: 'PRISM HYPER-LASER',
+    role: 'CONTINUOUS BEAM SNIPER',
+    desc: 'RMB fires a continuous 40 DPS plasma laser beam; LMB disabled.',
+    lore: '"Zero blade, pure collimated light. Melts voxels and rivals alike."',
+    cost: 8,
+    badgeColor: '#ff2a85',
+    statBars: { melee: 10, ranged: 100, mobility: 65, defense: 50 },
+    perks: [
+      { kind: 'special', text: 'Hold RMB: Continuous 30m Hyper-Laser Beam (40 DPS)' },
+      { kind: 'buff', text: 'Instant hitscan tracking & steady block carving' },
+      { kind: 'tradeoff', text: 'LMB melee slashes completely disabled' },
+    ],
+  },
+  {
+    id: CursorStyleId.Electric,
+    name: 'THUNDER VOLT',
+    role: 'HIGH-SPEED CHAIN ASSASSIN',
+    desc: '+10% speed, +1 Max Dash & 35% Chain Lightning arcs; -10% direct dmg.',
+    lore: '"Crackling arc-coils built to outrun bullets and shock whole squads."',
+    cost: 10,
+    badgeColor: '#38e8ff',
+    statBars: { melee: 62, ranged: 68, mobility: 100, defense: 55 },
+    perks: [
+      { kind: 'buff', text: '+10% movement speed & +1 Max Dash charge (4 base)' },
+      { kind: 'special', text: 'Chain Lightning: hits arc 35% dmg to 2 foes within 9m' },
+      { kind: 'tradeoff', text: '-10% direct LMB & RMB hit damage' },
+    ],
+  },
+  {
+    id: CursorStyleId.Katana,
+    name: 'RONIN KATANA',
+    role: 'PURE DUAL-SLASH BLADEMASTER',
+    desc: '+25% LMB dmg & reach, LMB + RMB stackable dual slashes, no ranged.',
+    lore: '"Folded a thousand times in laser-fire. Rejects projectiles for speed."',
+    cost: 15,
+    badgeColor: '#ff2a85',
+    statBars: { melee: 100, ranged: 12, mobility: 78, defense: 55 },
+    perks: [
+      { kind: 'buff', text: '+25% LMB damage & +25% melee slash reach' },
+      { kind: 'special', text: 'Dual-Hand Stackable: BOTH LMB & RMB execute rapid slashes' },
+      { kind: 'tradeoff', text: 'No ranged Flash Wave projectile (pure melee)' },
+    ],
+  },
 ];
 
 export const FLAG_GROUNDED = 1 << 0;

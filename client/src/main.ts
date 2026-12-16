@@ -1,7 +1,13 @@
 import './ui/styles.css';
 
 import { CENTER_SPAWNS, getArenaData, raycastArenaSurface, type AirOrbKind } from '../../shared/arena.js';
-import { ATTACK_SPECS, computeBlockDamage, evaluateDestructibleHits } from '../../shared/combat.js';
+import {
+  ATTACK_SPECS,
+  computeBlockDamage,
+  evaluateDestructibleHits,
+  getKitDamageMultiplier,
+  getKitRangeMultiplier,
+} from '../../shared/combat.js';
 import {
   ARENA_HALF_EXTENT,
   AttackKind,
@@ -29,6 +35,7 @@ import {
   STYLE_RANKS,
   VOID_RESPAWN_TIME_S,
   WORLD_SLASH_RESPAWN_MS,
+  getCursorKit,
   getKillstreakTier,
   type KillstreakTier,
 } from '../../shared/constants.js';
@@ -279,6 +286,9 @@ class PixelSlashApp {
 
   // Combat cooldowns (ms timestamps via performance.now())
   private globalAttackReadyAtMs = 0;
+  private rmbSlashReadyAtMs = 0;
+  private laserNextTickAtMs = 0;
+  private wasLaserFiring = false;
   private wheelUpReadyAtMs = 0;
   private wheelDownReadyAtMs = 0;
   private wheelUpCdSpanMs = ATTACK_SPECS[AttackKind.Uppercut].cooldownMs;
@@ -343,6 +353,7 @@ class PixelSlashApp {
       onRespawnTrigger: () => this.tryManualRespawn(),
     });
     this.input.setLook(firstSpawn.yaw, 0);
+    this.applyActiveKitToInput();
 
     this.hud = new HudController(uiRoot, this.settings, this.playerName, {
       onPlay: (name) => this.handleDropIn(name),
@@ -356,6 +367,23 @@ class PixelSlashApp {
       onToggleMute: () => this.toggleMute(),
       onSelectStyle: (styleId) => this.handleEquipStyle(styleId),
       onBuyStyle: (styleId) => this.handleBuyStyle(styleId),
+      onOpenForge: (initialStyleId) => {
+        this.stopLaserAudio();
+        this.renderer.setForgeOpen(true);
+        this.renderer.setForgePreview(initialStyleId);
+        this.audio.playForgeCycle();
+      },
+      onCloseForge: () => {
+        this.renderer.setForgeOpen(false);
+        this.audio.playForgeCycle();
+      },
+      onForgePreviewChange: (styleId) => {
+        this.renderer.setForgePreview(styleId);
+        this.audio.playForgeCycle();
+      },
+      onForgeDragRotate: (deltaRad) => {
+        this.renderer.rotateForgePreview(deltaRad);
+      },
     });
     this.hud.syncShop(this.shop.points, this.shop.ownedStyles, this.shop.equippedStyle);
 
@@ -419,6 +447,21 @@ class PixelSlashApp {
     this.applySettings({ muted: !this.settings.muted });
   }
 
+  private applyActiveKitToInput(): void {
+    const kit = getCursorKit(this.shop.equippedStyle);
+    this.input.setKitMode(kit.lmbDisabled, kit.rmbMode);
+    if (kit.rmbMode !== 'laser') {
+      this.stopLaserAudio();
+    }
+  }
+
+  private stopLaserAudio(): void {
+    if (this.wasLaserFiring) {
+      this.audio.stopLaserBeam();
+      this.wasLaserFiring = false;
+    }
+  }
+
   private handleBuyStyle(styleId: number): void {
     const cosmetic = CURSOR_COSMETICS.find((c) => c.id === styleId);
     if (!cosmetic) return;
@@ -434,10 +477,11 @@ class PixelSlashApp {
     saveShopState(this.shop);
 
     this.renderer.setLocalStyle(styleId);
+    this.renderer.triggerForgeBurst(true);
+    this.applyActiveKitToInput();
     this.net.updateProfile(this.playerName, styleId);
     this.hud.syncShop(this.shop.points, this.shop.ownedStyles, this.shop.equippedStyle);
-    this.audio.unlockAndStart();
-    this.audio.playPickup(PickupKind.Shield);
+    this.audio.playForgeCraft();
   }
 
   private handleEquipStyle(styleId: number): void {
@@ -446,8 +490,11 @@ class PixelSlashApp {
     saveShopState(this.shop);
 
     this.renderer.setLocalStyle(styleId);
+    this.renderer.triggerForgeBurst(false);
+    this.applyActiveKitToInput();
     this.net.updateProfile(this.playerName, styleId);
     this.hud.syncShop(this.shop.points, this.shop.ownedStyles, this.shop.equippedStyle);
+    this.audio.playForgeEquip();
   }
 
   private stopWorldSlashChargeAudio(): void {
@@ -500,7 +547,7 @@ class PixelSlashApp {
   }
 
   private readonly handleContainerClick = (): void => {
-    if (this.inGame && !this.input.isPointerLocked() && !this.hud.isSettingsOpen()) {
+    if (this.inGame && !this.input.isPointerLocked() && !this.hud.isSettingsOpen() && !this.hud.isForgeOpen()) {
       this.audio.unlockAndStart();
       this.input.requestPointerLock();
     }
@@ -509,6 +556,7 @@ class PixelSlashApp {
   private handleResume(): void {
     if (!this.inGame) return;
     this.audio.unlockAndStart();
+    this.renderer.setForgeOpen(false);
     this.hud.hideSettings();
     this.input.requestPointerLock();
   }
@@ -517,6 +565,8 @@ class PixelSlashApp {
     this.inGame = false;
     this.nearAirOrb = null;
     this.stopWorldSlashChargeAudio();
+    this.stopLaserAudio();
+    this.renderer.setForgeOpen(false);
     this.killcam.stop();
     this.input.setActive(false);
     this.input.exitPointerLock();
@@ -529,7 +579,10 @@ class PixelSlashApp {
       this.hud.hideSettings();
     } else {
       this.stopWorldSlashChargeAudio();
-      this.hud.showSettings();
+      this.stopLaserAudio();
+      if (!this.hud.isForgeOpen()) {
+        this.hud.showSettings();
+      }
     }
   }
 
@@ -801,8 +854,11 @@ class PixelSlashApp {
       }
 
       if (msg.killed) {
-        // Refund 1 Dash charge on elimination (up to tier max)!
-        const maxDashes = DASH_CHARGES + getKillstreakTier(this.localStreak).bonusDashes;
+        // Refund 1 Dash charge on elimination (up to tier + kit max)!
+        const maxDashes =
+          DASH_CHARGES +
+          getKillstreakTier(this.localStreak).bonusDashes +
+          getCursorKit(this.shop.equippedStyle).bonusDashes;
         this.motion.dashCharges = Math.min(maxDashes, this.motion.dashCharges + 1);
         this.audio.playKillFanfare();
         this.addFlow(28);
@@ -898,7 +954,8 @@ class PixelSlashApp {
 
       const gainedDashes = Math.max(0, newTier.bonusDashes - prevTier.bonusDashes);
       if (gainedDashes > 0) {
-        const maxDashes = DASH_CHARGES + newTier.bonusDashes;
+        const maxDashes =
+          DASH_CHARGES + newTier.bonusDashes + getCursorKit(this.shop.equippedStyle).bonusDashes;
         this.motion.dashCharges = Math.min(maxDashes, this.motion.dashCharges + gainedDashes);
       }
 
@@ -963,6 +1020,7 @@ class PixelSlashApp {
     this.localHasWorldSlash = false;
     this.input.setWorldSlashAvailable(false);
     this.stopWorldSlashChargeAudio();
+    this.stopLaserAudio();
     this.nearAirOrb = null;
     this.killstreakBanner = null;
     this.awaitingServerSpawnSync = true;
@@ -1012,9 +1070,12 @@ class PixelSlashApp {
   private snapToServerActor(x: number, y: number, z: number, yaw: number, hp: number): void {
     this.killcam.stop();
     this.stopWorldSlashChargeAudio();
+    this.stopLaserAudio();
     this.nearAirOrb = null;
     this.lastDeathWasVoid = false;
+    const kit = getCursorKit(this.shop.equippedStyle);
     this.motion = createInitialMotionState(x, y, z, yaw);
+    this.motion.dashCharges = DASH_CHARGES + kit.bonusDashes;
     this.input.setLook(yaw, 0);
     this.localHp = hp;
     this.respawnTimer = 0;
@@ -1025,6 +1086,7 @@ class PixelSlashApp {
   private respawnAtBestSpawn(notifyServer: boolean, preferCenter = false): void {
     this.killcam.stop();
     this.stopWorldSlashChargeAudio();
+    this.stopLaserAudio();
     this.nearAirOrb = null;
     this.localHasWorldSlash = false;
     this.lastDeathWasVoid = false;
@@ -1058,9 +1120,11 @@ class PixelSlashApp {
       }
     }
 
+    const kit = getCursorKit(this.shop.equippedStyle);
     this.motion = createInitialMotionState(bestSpawn.x, bestSpawn.y, bestSpawn.z, bestSpawn.yaw);
+    this.motion.dashCharges = DASH_CHARGES + kit.bonusDashes;
     this.input.setLook(bestSpawn.yaw, 0);
-    this.localHp = MAX_HP;
+    this.localHp = Math.min(MAX_OVERHEALTH_HP, MAX_HP + kit.spawnShieldHp);
     this.respawnTimer = 0;
     this.pendingUppercut = false;
     this.pendingSlam = false;
@@ -1192,8 +1256,13 @@ class PixelSlashApp {
     }
 
     const spec = ATTACK_SPECS[kind as AttackKind] ?? ATTACK_SPECS[AttackKind.Slash1];
+    const kit = getCursorKit(cursorStyle);
     const reach =
-      kind === AttackKind.FlashWave ? spec.range * (0.7 + charge * 0.45) : spec.range + 0.6;
+      kind === AttackKind.FlashWave
+        ? spec.range * (0.7 + charge * 0.45)
+        : kind === AttackKind.LaserBeam
+          ? spec.range
+          : spec.range * getKitRangeMultiplier(kind as AttackKind, kit) + 0.6;
     const hit = raycastArenaSurface(
       { x: ox, y: oy, z: oz },
       { x: dx, y: dy, z: dz },
@@ -1220,6 +1289,7 @@ class PixelSlashApp {
       cursorStyle
     );
 
+    if (kind === AttackKind.LaserBeam) return;
     const dist = Math.hypot(
       hit.x - this.motion.pos.x,
       hit.y - this.motion.pos.y,
@@ -1312,11 +1382,21 @@ class PixelSlashApp {
     speed: number,
     nowMs: number
   ): void {
-    const hits = evaluateDestructibleHits(kind, origin, dir, charge, speed, this.arena, this.brokenMask);
+    const kit = getCursorKit(this.shop.equippedStyle);
+    const hits = evaluateDestructibleHits(
+      kind,
+      origin,
+      dir,
+      charge,
+      speed,
+      this.arena,
+      this.brokenMask,
+      getKitRangeMultiplier(kind, kit)
+    );
     if (hits.length === 0) return;
 
     const streakTier = getKillstreakTier(this.localStreak);
-    const dmg = computeBlockDamage(kind, charge, streakTier.damageMult);
+    const dmg = computeBlockDamage(kind, charge, streakTier.damageMult * getKitDamageMultiplier(kind, kit));
 
     const coresToDetonate: number[] = [];
     const brokenIds: number[] = [];
@@ -1465,6 +1545,7 @@ class PixelSlashApp {
     const horizSpeed = Math.hypot(this.motion.vel.x, this.motion.vel.z);
     const cdMult = getKillstreakTier(this.localStreak).cooldownMult;
     const styleId = this.shop.equippedStyle;
+    const kit = getCursorKit(styleId);
 
     // 0. World Slash Release (5.0s full RMB charge -> reality-cleaving beam!)
     if (this.input.consumeWorldSlashRelease(nowMs)) {
@@ -1472,6 +1553,7 @@ class PixelSlashApp {
       this.worldSlashConsumedUntilMs = nowMs + 650;
       this.input.setWorldSlashAvailable(false);
       this.stopWorldSlashChargeAudio();
+      this.stopLaserAudio();
       this.globalAttackReadyAtMs = nowMs + ATTACK_SPECS[AttackKind.WorldSlash].cooldownMs * cdMult;
       this.renderer.triggerViewmodelAttack(AttackKind.WorldSlash, 1.0);
       this.renderer.triggerImpactFrames(0.18);
@@ -1525,8 +1607,22 @@ class PixelSlashApp {
       return;
     }
 
-    // 3. RMB Release -> Flash Wave (scales with charge 0..1)
-    if (nowMs >= this.globalAttackReadyAtMs) {
+    // 3a. Prism Hyper-Laser Continuous RMB Beam (10 Hz stream, LMB disabled)
+    if (kit.rmbMode === 'laser' && this.input.isLaserFiring()) {
+      if (!this.wasLaserFiring) {
+        this.audio.startLaserBeam();
+        this.wasLaserFiring = true;
+      }
+      if (nowMs >= this.laserNextTickAtMs) {
+        this.laserNextTickAtMs = nowMs + ATTACK_SPECS[AttackKind.LaserBeam].cooldownMs * cdMult;
+        this.renderer.triggerScreenShake(0.035);
+        this.executeAttack(AttackKind.LaserBeam, 0, nowMs);
+      }
+      return;
+    }
+
+    // 3b. Standard RMB Release -> Flash Wave (scales with charge 0..1)
+    if (kit.rmbMode === 'flashwave' && nowMs >= this.globalAttackReadyAtMs) {
       const releasedCharge = this.input.consumeRmbRelease(nowMs);
       if (releasedCharge !== null) {
         this.globalAttackReadyAtMs = nowMs + ATTACK_SPECS[AttackKind.FlashWave].cooldownMs * cdMult;
@@ -1543,8 +1639,8 @@ class PixelSlashApp {
       }
     }
 
-    // 4. LMB -> Rapid 3-hit Slash Combo (with input buffering)
-    if (nowMs >= this.globalAttackReadyAtMs && this.input.hasPendingLmb(nowMs)) {
+    // 4a. LMB -> Rapid 3-hit Slash Combo (disabled on Prism Hyper-Laser)
+    if (!kit.lmbDisabled && nowMs >= this.globalAttackReadyAtMs && this.input.hasPendingLmb(nowMs)) {
       const kind = this.input.consumeLmbSlash(nowMs);
       this.globalAttackReadyAtMs = nowMs + ATTACK_SPECS[kind].cooldownMs * cdMult;
       this.renderer.triggerViewmodelAttack(kind, 0);
@@ -1554,6 +1650,21 @@ class PixelSlashApp {
       if (horizSpeed >= 24) {
         this.addFlow(10);
         this.addTrick('MOMENTUM SLASH!', 140, '#ffb800');
+      }
+      this.executeAttack(kind, 0, nowMs);
+    }
+
+    // 4b. Ronin Katana Stackable Off-Hand RMB Slash (independent cooldown from LMB!)
+    if (kit.rmbMode === 'slash' && nowMs >= this.rmbSlashReadyAtMs && this.input.hasPendingRmbSlash(nowMs)) {
+      const kind = this.input.consumeRmbSlash(nowMs);
+      this.rmbSlashReadyAtMs = nowMs + ATTACK_SPECS[kind].cooldownMs * cdMult;
+      this.renderer.triggerViewmodelAttack(kind, 0);
+      this.audio.playSlash(kind, styleId);
+      this.renderer.triggerScreenShake(kind === AttackKind.Slash3 ? 0.2 : 0.08);
+      this.hud.triggerCrosshairSlash(kind);
+      if (horizSpeed >= 24) {
+        this.addFlow(10);
+        this.addTrick('DUAL KATANA SLASH!', 150, '#ff2a85');
       }
       this.executeAttack(kind, 0, nowMs);
     }
@@ -1611,8 +1722,16 @@ class PixelSlashApp {
       this.stopWorldSlashChargeAudio();
     }
 
+    // Sync continuous Hyper-Laser hum audio
+    const laserActive = this.inGame && !this.motion.dead && this.input.isLaserFiring();
+    if (!laserActive && this.wasLaserFiring) {
+      this.stopLaserAudio();
+    }
+
     const streakTier = getKillstreakTier(this.localStreak);
-    const maxDashes = DASH_CHARGES + streakTier.bonusDashes;
+    const activeKit = getCursorKit(this.shop.equippedStyle);
+    const maxDashes = DASH_CHARGES + streakTier.bonusDashes + activeKit.bonusDashes;
+    const totalSpeedMult = streakTier.speedMult * activeKit.speedMult;
 
     // Fixed 120Hz local physics simulation
     if (this.inGame) {
@@ -1653,7 +1772,7 @@ class PixelSlashApp {
             moveInput,
             PHYSICS_FIXED_DT,
             this.brokenMask,
-            streakTier.speedMult,
+            totalSpeedMult,
             maxDashes
           );
           this.nearAirOrb = ev.nearAirOrb;
@@ -1828,13 +1947,14 @@ class PixelSlashApp {
       cursorStyle: this.shop.equippedStyle,
       hasWorldSlash: this.localHasWorldSlash,
       worldSlashCharge: this.input.getWorldSlashCharge(),
+      laserFiring: laserActive,
     };
     this.renderer.render(frameInput, renderActors);
 
     // Update HUD
     if (this.inGame) {
       const activeTier = getKillstreakTier(this.localStreak);
-      const activeMaxDashes = DASH_CHARGES + activeTier.bonusDashes;
+      const activeMaxDashes = DASH_CHARGES + activeTier.bonusDashes + activeKit.bonusDashes;
       const styleInfo = getStyleRank(this.styleScore);
       const wheelUpCdPct = Math.max(0, (this.wheelUpReadyAtMs - nowMs) / Math.max(1, this.wheelUpCdSpanMs));
       const wheelDownCdPct = Math.max(0, (this.wheelDownReadyAtMs - nowMs) / Math.max(1, this.wheelDownCdSpanMs));
@@ -1888,6 +2008,7 @@ class PixelSlashApp {
         points: this.shop.points,
         equippedStyle: this.shop.equippedStyle,
         ownedStyles: this.shop.ownedStyles,
+        laserFiring: laserActive,
       };
       this.hud.update(hudState, nowMs);
     } else if (this.net.isConnected()) {

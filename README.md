@@ -4,7 +4,13 @@ Ultra-optimized browser multiplayer 3D pixel-art parkour & slash FPS arena engin
 
 ## Features
 - **Pure First-Person 3D Cursor POV**: Wield a stylized 3D pixel mouse cursor-blade in first person while fighting other players rendered as prominent glowing 3D neon cursors (auto-assigned unique neon colors per player, **3x Retro** pixel rendering by default).
-- **Cosmetic Cursor Armory (`1 kill = 1 point`)**: Earn points from PvP eliminations and unlock/equip 6 distinct sculpted 3D cursor skins (`Pixel Classic`, `Mecha Overlord`, `Solar Inferno`, `Prism Hyper-Laser`, `Thunder Volt`, `Ronin Katana`), each with **its own signature elemental attack VFX** (3D pixelated forked lightning bolts, crimson anime iaijutsu cut-lines & drifting sakura petals, razor laser beam shafts, fiery magma firestorms, and holo-matrix rail-grids) and audio accents.
+- **3D Cyber-Forge Blacksmith Shop & 6 Distinct Cursor Kits (`1 kill = 1 point`)**: Open the full-screen 3D **Cyber-Forge Armory** (complete with a voxel Cyber-Blacksmith NPC hammering at a plasma furnace, holographic anvil, drag-to-rotate 3D turntable, arrow browsing, live stat bars, and forge SFX) to unlock and equip 6 cursors with unique combat kits and signature elemental attack VFX:
+  - **Pixel Classic** *(Free)*: Balanced baseline — 3-hit LMB slash combo + charged RMB Flash Wave.
+  - **Mecha Overlord** *(3 pts)*: Spawns with **+25 HP Shield (125 HP)** & **+10% RMB Flash Wave damage**, `-10% LMB damage`.
+  - **Solar Inferno** *(5 pts)*: **+15% LMB melee damage** + passive **5 DPS Burning Aura** (`6.5m` radius).
+  - **Prism Hyper-Laser** *(8 pts)*: **Hold RMB** fires a continuous **30m 40 DPS plasma laser beam**; LMB melee disabled.
+  - **Thunder Volt** *(10 pts)*: **+10% movement speed**, **+1 Max Dash charge (4 base)**, and **35% Chain Lightning** arcs to up to 2 enemies within `9m`; `-10% direct hit damage`.
+  - **Ronin Katana** *(15 pts)*: **+25% LMB damage** & **+25% slash reach**, no ranged Flash Wave — **BOTH LMB & RMB** execute stackable rapid dual-hand slashes.
 - **Momentum-Preserving Movement & Combos**:
   - **Dash** (`Shift` / `E`, 3 regenerating charges up to 5 on killstreaks + kill refund)
   - **Slide** (`Ctrl` / `C`, low friction & slope boost)

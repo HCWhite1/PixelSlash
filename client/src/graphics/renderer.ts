@@ -16,6 +16,7 @@ import {
 import type { AttackVfxPayload, GameSettings, KillcamCameraPose, RemotePlayerView } from '../types.js';
 import { ArenaBuilder, FOG_COLOR } from './arenaBuilder.js';
 import { CursorViewModel, RemoteCursorAvatar, disposeCursorGeometries } from './cursorMesh.js';
+import { ForgeShopScene } from './forgeShopScene.js';
 import { disposePixelTextures } from './pixelTextures.js';
 import { VfxSystem } from './vfx.js';
 
@@ -49,6 +50,8 @@ export interface RendererLocalFrameInput {
   worldSlashCharge?: number;
   /** equipped CursorStyleId; omit to keep the style chosen with setLocalStyle() */
   cursorStyle?: number;
+  /** true while Prism Hyper-Laser continuous RMB beam is firing */
+  laserFiring?: boolean;
 }
 
 const DEG = Math.PI / 180;
@@ -78,6 +81,9 @@ export class GameRenderer {
   private readonly arena: ArenaBuilder;
   private readonly vfx: VfxSystem;
   private readonly viewmodel: CursorViewModel;
+  private readonly forge: ForgeShopScene;
+  private forgeOpen = false;
+  private localAuraRingAcc = 0;
   private readonly avatars = new Map<number, RemoteCursorAvatar>();
   private readonly removeList: number[] = [];
   private readonly overlay: HTMLDivElement;
@@ -175,6 +181,7 @@ export class GameRenderer {
     );
     this.viewmodel = new CursorViewModel(CURSOR_COLORS[0]);
     this.camera.add(this.viewmodel.root);
+    this.forge = new ForgeShopScene(16 / 9);
 
     // hit / damage vignette overlay
     if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
@@ -218,6 +225,32 @@ export class GameRenderer {
     this.viewmodel.setStyle(this.localStyle);
   }
 
+  /** Switch the canvas between the live arena and the 3D Cyber-Forge Blacksmith Shop. */
+  setForgeOpen(open: boolean): void {
+    this.forgeOpen = open;
+    if (open) {
+      this.renderer.domElement.style.filter = '';
+      this.impactBeat = -1;
+      this.impactFrameTimer = 0;
+      if (this.lastOverlayOpacity !== 0) {
+        this.lastOverlayOpacity = 0;
+        this.overlay.style.opacity = '0';
+      }
+    }
+  }
+
+  setForgePreview(styleId: number, accentHex?: number): void {
+    this.forge.setPreviewStyle(styleId, accentHex);
+  }
+
+  rotateForgePreview(deltaRad: number): void {
+    this.forge.addUserYaw(deltaRad);
+  }
+
+  triggerForgeBurst(isCraft: boolean): void {
+    this.forge.triggerCraftBurst(isCraft);
+  }
+
   private resize(): void {
     const w = Math.max(1, this.container.clientWidth || window.innerWidth);
     const h = Math.max(1, this.container.clientHeight || window.innerHeight);
@@ -232,6 +265,7 @@ export class GameRenderer {
     canvas.style.imageRendering = 'pixelated';
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.forge.resize(w / h);
   }
 
   // -------------------------------------------------------------------------
@@ -252,7 +286,7 @@ export class GameRenderer {
     const streak = vfx.isLocal ? this.localStreak : (this.avatars.get(vfx.attackerId)?.streak ?? 0);
     const style = vfx.cursorStyle ?? (vfx.isLocal ? this.localStyle : (this.avatars.get(vfx.attackerId)?.style ?? 0));
     this.arena.recordSlashCut(vfx.ox, vfx.oy, vfx.oz, vfx.dx, vfx.dy, vfx.dz, vfx.kind, vfx.colorHex);
-    this.vfx.spawnAttack(vfx, streak, style);
+    this.vfx.spawnAttack(vfx, streak, style, this.arena.brokenMask);
     switch (vfx.kind) {
       case AttackKind.FlashSlam:
         this.shakeByDistance(vfx.ox, vfx.oy, vfx.oz, 34, vfx.isLocal ? 0.8 : 0.6);
@@ -412,6 +446,14 @@ export class GameRenderer {
   render(frame: RendererLocalFrameInput, remotePlayers: readonly RemotePlayerView[]): void {
     const dt = clamp(frame.dt, 0, 0.1);
     const nowSec = frame.nowMs * 0.001;
+
+    if (this.forgeOpen) {
+      this.forge.update(dt, nowSec);
+      const r = this.renderer;
+      r.clear(true, true, true);
+      r.render(this.forge.scene, this.forge.camera);
+      return;
+    }
 
     if (frame.colorIndex !== this.frameColorIndex) {
       this.frameColorIndex = frame.colorIndex;
@@ -638,10 +680,32 @@ export class GameRenderer {
   private emitLocalTrail(frame: RendererLocalFrameInput, dt: number): void {
     if (!frame.inGame || frame.dead) {
       this.localFlameAcc = 0;
+      this.localAuraRingAcc = 0;
       return;
     }
     const lvl = getKillstreakTier(frame.streak).flameLevel;
     this.emitLocalStyleAccent(frame, dt);
+    // Solar Inferno passive 6.5m burning aura perimeter embers
+    if (this.localStyle === 2) {
+      this.localAuraRingAcc = Math.min(this.localAuraRingAcc + 18 * dt, 4);
+      while (this.localAuraRingAcc >= 1) {
+        this.localAuraRingAcc -= 1;
+        const ang = Math.random() * Math.PI * 2;
+        const rad = 5.9 + Math.random() * 0.7;
+        this.vfx.spawnFlame(
+          frame.x + Math.cos(ang) * rad,
+          frame.y + 0.12,
+          frame.z + Math.sin(ang) * rad,
+          -Math.sin(ang) * 1.4,
+          1.1 + Math.random() * 1.6,
+          Math.cos(ang) * 1.4,
+          0.42 + Math.random() * 0.3,
+          0.16 + Math.random() * 0.12
+        );
+      }
+    } else {
+      this.localAuraRingAcc = 0;
+    }
     let rate = 0;
     if (frame.dashing) rate += 50;
     if (frame.streak >= 2) rate += 4 + lvl * 3;
@@ -822,6 +886,7 @@ export class GameRenderer {
     this.avatars.clear();
     this.camera.remove(this.viewmodel.root);
     this.viewmodel.dispose();
+    this.forge.dispose();
     this.vfx.dispose();
     this.arena.dispose();
     disposeCursorGeometries();

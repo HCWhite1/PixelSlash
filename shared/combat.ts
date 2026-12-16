@@ -1,5 +1,5 @@
 import { ArenaData, Vec3Like, forEachDestructibleInXZ } from './arena.js';
-import { AttackKind, PLAYER_HEIGHT, PLAYER_RADIUS } from './constants.js';
+import { AttackKind, CursorKit, PLAYER_HEIGHT, PLAYER_RADIUS } from './constants.js';
 
 export interface AttackSpec {
   readonly kind: AttackKind;
@@ -102,10 +102,21 @@ export const ATTACK_SPECS: Record<AttackKind, AttackSpec> = {
     knockbackUp: 16,
     blockDamage: 9999,
   },
+  [AttackKind.LaserBeam]: {
+    kind: AttackKind.LaserBeam,
+    cooldownMs: 100,
+    baseDamage: 4, // 40 DPS continuous beam at 10 Hz
+    range: 30,
+    coneDot: 0.96,
+    radius: 0.55,
+    knockbackHoriz: 1.6,
+    knockbackUp: 0.35,
+    blockDamage: 7,
+  },
 };
 
 export function getAttackSpec(kind: number): AttackSpec {
-  if (kind >= 0 && kind <= AttackKind.WorldSlash) {
+  if (kind >= 0 && kind <= AttackKind.LaserBeam) {
     return ATTACK_SPECS[kind as AttackKind];
   }
   return ATTACK_SPECS[AttackKind.Slash1];
@@ -117,20 +128,42 @@ export function computeMomentumScale(speed: number): number {
   return 1.0 + extra * 0.45;
 }
 
+export function isLmbSlashKind(kind: AttackKind): boolean {
+  return kind === AttackKind.Slash1 || kind === AttackKind.Slash2 || kind === AttackKind.Slash3;
+}
+
+export function getKitDamageMultiplier(kind: AttackKind, kit?: CursorKit): number {
+  if (!kit) return 1.0;
+  if (isLmbSlashKind(kind)) return kit.lmbDamageMult;
+  if (kind === AttackKind.FlashWave) return kit.rmbDamageMult;
+  return 1.0;
+}
+
+export function getKitRangeMultiplier(kind: AttackKind, kit?: CursorKit): number {
+  if (!kit) return 1.0;
+  if (isLmbSlashKind(kind)) return kit.lmbRangeMult;
+  return 1.0;
+}
+
 export function computeAttackDamage(
   kind: AttackKind,
   speed: number,
-  charge = 0
+  charge = 0,
+  kit?: CursorKit
 ): number {
   const spec = getAttackSpec(kind);
   const clampedCharge = Math.max(0, Math.min(1, charge));
+  const kitMult = getKitDamageMultiplier(kind, kit);
+  if (kind === AttackKind.LaserBeam) {
+    return Math.max(1, Math.round(spec.baseDamage * kitMult));
+  }
   let dmg = spec.baseDamage;
   if (kind === AttackKind.FlashWave) {
     dmg = spec.baseDamage + 64 * Math.pow(clampedCharge, 1.5);
   } else if (kind === AttackKind.FlashSlam) {
     dmg = spec.baseDamage + 60 * Math.pow(clampedCharge, 1.35);
   }
-  return Math.round(dmg * computeMomentumScale(speed));
+  return Math.max(1, Math.round(dmg * computeMomentumScale(speed) * kitMult));
 }
 
 export function evaluateMeleeArcHit(
@@ -298,7 +331,8 @@ export function evaluateDestructibleHits(
   charge: number,
   speed: number,
   arena: ArenaData,
-  brokenMask: Uint8Array | readonly boolean[]
+  brokenMask: Uint8Array | readonly boolean[],
+  rangeMult = 1
 ): number[] {
   const spec = getAttackSpec(kind);
   const clampedCharge = Math.max(0, Math.min(1, charge));
@@ -324,6 +358,39 @@ export function evaluateDestructibleHits(
         hits.push(d.id);
       }
     }
+    return hits;
+  }
+
+  if (kind === AttackKind.LaserBeam) {
+    const maxDist = spec.range * Math.max(0.1, rangeMult);
+    let bestId = -1;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < arena.destructibles.length; i++) {
+      if (brokenMask[i]) continue;
+      const d = arena.destructibles[i];
+      const boxRadius = Math.max(d.hx, d.hy, d.hz);
+      if (
+        evaluateFlashWaveCapsule(
+          origin,
+          dir,
+          maxDist,
+          0.38,
+          { x: d.x, y: d.y - d.hy, z: d.z },
+          boxRadius,
+          d.hy * 2
+        )
+      ) {
+        const dx = d.x - origin.x;
+        const dy = d.y - origin.y;
+        const dz = d.z - origin.z;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        if (dSq < bestDistSq) {
+          bestDistSq = dSq;
+          bestId = d.id;
+        }
+      }
+    }
+    if (bestId >= 0) hits.push(bestId);
     return hits;
   }
 
@@ -371,7 +438,7 @@ export function evaluateDestructibleHits(
 
   // Tight surgical slash-plane carving along M1/M2/M3/Uppercut cut lines
   const isLightSlash = kind === AttackKind.Slash1 || kind === AttackKind.Slash2;
-  const range = (isLightSlash ? spec.range * 0.92 : spec.range) * reachMult;
+  const range = (isLightSlash ? spec.range * 0.92 : spec.range) * reachMult * rangeMult;
   const coneDot = isLightSlash ? 0.68 : spec.coneDot;
   const padRadius = isLightSlash ? 0.12 : 0.32;
 

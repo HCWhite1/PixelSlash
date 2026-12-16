@@ -12,7 +12,7 @@ import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
-import { CENTER_SPAWNS, getArenaData, type SpawnPoint, type Vec3Like } from '../shared/arena.js';
+import { CENTER_SPAWNS, getArenaData, raycastArenaSurface, type SpawnPoint, type Vec3Like } from '../shared/arena.js';
 import {
   ATTACK_SPECS,
   computeAttackDamage,
@@ -23,6 +23,9 @@ import {
   evaluateMeleeArcHit,
   evaluateSphereAoE,
   evaluateWorldSlashCorridor,
+  getKitDamageMultiplier,
+  getKitRangeMultiplier,
+  isLmbSlashKind,
 } from '../shared/combat.js';
 import {
   ARENA_HALF_EXTENT,
@@ -60,6 +63,7 @@ import {
   VOID_RESPAWN_TIME_S,
   WORLD_SLASH_DROP_RESPAWN_MS,
   WORLD_SLASH_RESPAWN_MS,
+  getCursorKit,
   getKillstreakTier,
 } from '../shared/constants.js';
 import {
@@ -107,11 +111,15 @@ export const STATE_RATE_LIMIT = 45;
 /** Hard cap of any messages per second before a connection is considered abusive. */
 export const MAX_MSGS_PER_SEC = 120;
 /** Attack messages per sliding second (all kinds combined). */
-export const ATTACK_RATE_LIMIT = 16;
+export const ATTACK_RATE_LIMIT = 24;
 /** Kill-credit window after a knock for void deaths. */
 export const VOID_CREDIT_MS = 4000;
 /** attackKind sentinel in MSG_KILL / MSG_HIT for explosive-core damage. */
 export const KILL_KIND_CORE = 200;
+/** attackKind sentinel in MSG_KILL / MSG_HIT for Solar Inferno passive fire aura. */
+export const KILL_KIND_AURA = 201;
+/** attackKind sentinel in MSG_KILL / MSG_HIT for Thunder Volt chain lightning arc. */
+export const KILL_KIND_CHAIN = 202;
 /** attackKind sentinel in MSG_KILL for an uncredited fall into the void. */
 export const KILL_KIND_VOID = 255;
 
@@ -131,7 +139,7 @@ const MOTION_FLAGS_MASK =
   FLAG_SLAMMING |
   FLAG_WS_CHARGING;
 const BOUND_XZ = ARENA_HALF_EXTENT + 26;
-const MAX_ATTACK_KIND = AttackKind.WorldSlash;
+const MAX_ATTACK_KIND = AttackKind.LaserBeam;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -233,6 +241,7 @@ class Actor implements SnapshotActorWrite, BotBody, BotTargetView {
   peakSpeedAt = -1e12;
   cursorStyle = 0;
   hasWorldSlash = false;
+  lastAuraTickAt = 0;
   conn: ClientConnection | null = null;
 
   constructor(
@@ -705,7 +714,10 @@ export class PixelSlashServer {
           const nextStyle = Math.max(0, Math.min(CURSOR_COSMETICS.length - 1, msg.colorIndex));
           if (msg.name !== actor.name || nextStyle !== actor.cursorStyle) {
             actor.name = msg.name;
-            actor.cursorStyle = nextStyle;
+            if (nextStyle !== actor.cursorStyle) {
+              actor.cursorStyle = nextStyle;
+              actor.lastAuraTickAt = now;
+            }
             this.broadcast(
               encodeRosterAdd({
                 id: actor.id,
@@ -861,7 +873,8 @@ export class PixelSlashServer {
     if (actor.dead) return;
 
     const streakTier = getKillstreakTier(actor.streak);
-    const speedMult = streakTier.speedMult;
+    const kit = getCursorKit(actor.cursorStyle);
+    const speedMult = streakTier.speedMult * kit.speedMult;
 
     if (actor.syncPending) {
       const d = Math.hypot(x - actor.x, y - actor.y, z - actor.z);
@@ -965,9 +978,14 @@ export class PixelSlashServer {
     if (!attacker || attacker.dead) return false;
     if (!Number.isInteger(kind) || kind < 0 || kind > MAX_ATTACK_KIND) return false;
     if (kind === AttackKind.WorldSlash && !attacker.hasWorldSlash) return false;
+    const kit = getCursorKit(attacker.cursorStyle);
+    if (kit.lmbDisabled && isLmbSlashKind(kind as AttackKind)) return false;
+    if (kind === AttackKind.FlashWave && kit.rmbMode !== 'flashwave') return false;
+    if (kind === AttackKind.LaserBeam && kit.rmbMode !== 'laser') return false;
     const spec = ATTACK_SPECS[kind as AttackKind];
     const streakTier = getKillstreakTier(attacker.streak);
-    const effectiveCooldown = spec.cooldownMs * streakTier.cooldownMult;
+    const kitCooldownMult = isLmbSlashKind(kind as AttackKind) ? kit.lmbCooldownMult : 1.0;
+    const effectiveCooldown = spec.cooldownMs * streakTier.cooldownMult * kitCooldownMult;
     if (now - attacker.lastAttackAt[kind] < effectiveCooldown - COOLDOWN_JITTER_MS) return false;
     if (now - attacker.attackTimes[attacker.attackHead] < 1000) return false;
     attacker.lastAttackAt[kind] = now;
@@ -995,7 +1013,7 @@ export class PixelSlashServer {
 
     const curSpeed = Math.hypot(attacker.vx, attacker.vz);
     const recentPeak = now - attacker.peakSpeedAt < 700 ? attacker.peakSpeed : 0;
-    const allowedSpeed = Math.min(MAX_HARD_SPEED * streakTier.speedMult, Math.max(curSpeed, recentPeak) + 6);
+    const allowedSpeed = Math.min(MAX_HARD_SPEED * streakTier.speedMult * kit.speedMult, Math.max(curSpeed, recentPeak) + 6);
     if (!Number.isFinite(speed) || speed < 0) speed = 0;
     if (speed > allowedSpeed) speed = allowedSpeed;
 
@@ -1028,6 +1046,15 @@ export class PixelSlashServer {
     dir.y = dy;
     dir.z = dz;
 
+    const arena = getArenaData();
+    let kitRangeMult = getKitRangeMultiplier(kind as AttackKind, kit);
+    if (kind === AttackKind.LaserBeam) {
+      const surfHit = raycastArenaSurface(origin, dir, spec.range, this.blockBroken);
+      if (surfHit) {
+        kitRangeMult = Math.min(1, (surfHit.dist + 0.35) / spec.range);
+      }
+    }
+
     // --- VFX for everyone else (sender already played it locally)
     if (this.humanCount > 0) {
       this.broadcast(
@@ -1040,12 +1067,13 @@ export class PixelSlashServer {
     const isWorldSlash = kind === AttackKind.WorldSlash;
     const baseDamage = isWorldSlash
       ? spec.baseDamage
-      : computeAttackDamage(kind as AttackKind, speed, charge) * streakTier.damageMult;
+      : computeAttackDamage(kind as AttackKind, speed, charge, kit) * streakTier.damageMult;
     const isSphere = kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova;
+    let primaryHits: Array<{ actor: Actor; dmg: number }> | null = null;
     for (let i = 0; i < this.actorList.length; i++) {
       const t = this.actorList[i];
       if (t === attacker || t.dead) continue;
-      const factor = this.evaluateTarget(t, kind, charge, speed, now);
+      const factor = this.evaluateTarget(t, kind, charge, speed, now, kitRangeMult);
       if (factor <= 0) continue;
       // No slashing through walls (except World Slash, which cleaves the entire arena!).
       if (!isWorldSlash && !lineOfSightClear(ox, oy, oz, t.x, t.y + PLAYER_HEIGHT * 0.5, t.z, this.blockBroken)) continue;
@@ -1076,6 +1104,39 @@ export class PixelSlashServer {
       if (kind === AttackKind.FlashWave) kh *= 1 + charge * 0.5;
       const ku = spec.knockbackUp * (isSphere ? factor : 1);
       this.applyDamage(t, attacker, kind, dmg, hx * kh, ku, hz * kh, now);
+      if (kit.chainLightningPct > 0 && kit.chainLightningRange > 0 && !isWorldSlash) {
+        if (!primaryHits) primaryHits = [];
+        primaryHits.push({ actor: t, dmg });
+      }
+    }
+
+    // --- Thunder Volt Chain Lightning arcs (strictly to un-hit nearby enemies)
+    if (primaryHits && primaryHits.length > 0) {
+      const rangeSq = kit.chainLightningRange * kit.chainLightningRange;
+      for (let p = 0; p < primaryHits.length; p++) {
+        const src = primaryHits[p].actor;
+        const arcDmg = Math.max(1, Math.round(primaryHits[p].dmg * kit.chainLightningPct));
+        let chained = 0;
+        for (let j = 0; j < this.actorList.length && chained < 2; j++) {
+          const other = this.actorList[j];
+          if (other === attacker || other === src || other.dead) continue;
+          let alreadyPrimary = false;
+          for (let q = 0; q < primaryHits.length; q++) {
+            if (primaryHits[q].actor === other) {
+              alreadyPrimary = true;
+              break;
+            }
+          }
+          if (alreadyPrimary) continue;
+          const ddx = other.x - src.x;
+          const ddy = other.y - src.y;
+          const ddz = other.z - src.z;
+          if (ddx * ddx + ddy * ddy + ddz * ddz > rangeSq) continue;
+          if (!lineOfSightClear(src.x, src.y + 1.0, src.z, other.x, other.y + 1.0, other.z, this.blockBroken)) continue;
+          this.applyDamage(other, attacker, KILL_KIND_CHAIN, arcDmg, 0, 1.5, 0, now);
+          chained++;
+        }
+      }
     }
 
     // --- Destructibles
@@ -1085,11 +1146,16 @@ export class PixelSlashServer {
       dir,
       charge,
       speed,
-      getArenaData(),
-      this.blockBroken
+      arena,
+      this.blockBroken,
+      kitRangeMult
     );
     if (hits.length > 0) {
-      const blockDmg = computeBlockDamage(kind as AttackKind, charge, streakTier.damageMult);
+      const blockDmg = computeBlockDamage(
+        kind as AttackKind,
+        charge,
+        streakTier.damageMult * getKitDamageMultiplier(kind as AttackKind, kit)
+      );
       for (let i = 0; i < hits.length; i++) this.damageBlock(hits[i], blockDmg, attacker, now);
       this.flushBlockUpdates();
     }
@@ -1097,12 +1163,19 @@ export class PixelSlashServer {
   }
 
   /** Hit factor (0 = miss) against current position, then recent history. */
-  private evaluateTarget(t: Actor, kind: number, charge: number, speed: number, now: number): number {
+  private evaluateTarget(
+    t: Actor,
+    kind: number,
+    charge: number,
+    speed: number,
+    now: number,
+    rangeMult = 1
+  ): number {
     const tp = this.sTarget;
     tp.x = t.x;
     tp.y = t.y;
     tp.z = t.z;
-    let best = this.hitFactor(kind, charge, speed, tp);
+    let best = this.hitFactor(kind, charge, speed, tp, rangeMult);
     if (best >= 1) return best;
     const h = t.hist;
     for (let n = 0; n < t.histCount; n++) {
@@ -1111,14 +1184,14 @@ export class PixelSlashServer {
       tp.x = h[idx];
       tp.y = h[idx + 1];
       tp.z = h[idx + 2];
-      const f = this.hitFactor(kind, charge, speed, tp);
+      const f = this.hitFactor(kind, charge, speed, tp, rangeMult);
       if (f > best) best = f;
       if (best >= 1) break;
     }
     return best;
   }
 
-  private hitFactor(kind: number, charge: number, speed: number, tp: Vec3Like): number {
+  private hitFactor(kind: number, charge: number, speed: number, tp: Vec3Like, rangeMult = 1): number {
     const spec = ATTACK_SPECS[kind as AttackKind];
     const o = this.sOrigin;
     const d = this.sDir;
@@ -1128,6 +1201,10 @@ export class PixelSlashServer {
         const rad = spec.radius * (0.9 + charge * 0.85);
         return evaluateFlashWaveCapsule(o, d, len, rad, tp) ? 1 : 0;
       }
+      case AttackKind.LaserBeam: {
+        const len = spec.range * rangeMult;
+        return evaluateFlashWaveCapsule(o, d, len, spec.radius, tp) ? 1 : 0;
+      }
       case AttackKind.FlashSlam:
         return evaluateSphereAoE(o, spec.radius * (1 + charge * 0.4), tp);
       case AttackKind.FlashNova:
@@ -1135,7 +1212,7 @@ export class PixelSlashServer {
       case AttackKind.WorldSlash:
         return evaluateWorldSlashCorridor(o, d, spec.range, spec.radius, tp) ? 1 : 0;
       default: {
-        const reach = 1 + Math.min(0.25, Math.max(0, (speed - 14) / 40) * 0.25);
+        const reach = (1 + Math.min(0.25, Math.max(0, (speed - 14) / 40) * 0.25)) * rangeMult;
         return evaluateMeleeArcHit(o, d, spec.range * reach, spec.coneDot, tp) ? 1 : 0;
       }
     }
@@ -1505,16 +1582,18 @@ export class PixelSlashServer {
 
   private spawnActor(a: Actor, now: number, preferCenter = false): void {
     const s = this.pickSpawn(a, preferCenter || a.voidDeath);
+    const kit = getCursorKit(a.cursorStyle);
     a.x = s.x;
     a.y = s.y;
     a.z = s.z;
     a.vx = a.vy = a.vz = 0;
     a.yaw = s.yaw;
     a.pitch = 0;
-    a.hp = MAX_HP;
+    a.hp = Math.min(MAX_OVERHEALTH_HP, MAX_HP + kit.spawnShieldHp);
     a.dead = false;
     a.voidDeath = false;
     a.hasWorldSlash = false;
+    a.lastAuraTickAt = now;
     a.motionFlags = 0;
     a.lastAttackerId = 0;
     a.lastHitAt = -1e12;
@@ -1603,6 +1682,7 @@ export class PixelSlashServer {
 
     this.processRegen(now);
     this.processPickups(now);
+    this.processKitAuras(now);
 
     // History + broadcast flags
     for (let i = 0; i < list.length; i++) {
@@ -1630,6 +1710,30 @@ export class PixelSlashServer {
     const took = performance.now() - t0;
     this.tickMsAvg = this.ticks === 1 ? took : this.tickMsAvg * 0.95 + took * 0.05;
     if (took > this.maxTickMs) this.maxTickMs = took;
+  }
+
+  private processKitAuras(now: number): void {
+    const list = this.actorList;
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (a.dead) continue;
+      const kit = getCursorKit(a.cursorStyle);
+      if (kit.auraDps <= 0 || kit.auraRadius <= 0) continue;
+      if (now - a.lastAuraTickAt < 1000) continue;
+      a.lastAuraTickAt = now;
+      const maxR = kit.auraRadius + PLAYER_RADIUS;
+      const maxRSq = maxR * maxR;
+      for (let j = 0; j < list.length; j++) {
+        const t = list[j];
+        if (t === a || t.dead) continue;
+        const dx = t.x - a.x;
+        const dy = t.y - a.y;
+        const dz = t.z - a.z;
+        if (dx * dx + dy * dy + dz * dz > maxRSq) continue;
+        if (!lineOfSightClear(a.x, a.y + 1.0, a.z, t.x, t.y + 1.0, t.z, this.blockBroken)) continue;
+        this.applyDamage(t, a, KILL_KIND_AURA, kit.auraDps, 0, 0, 0, now);
+      }
+    }
   }
 
   private housekeeping(now: number): void {

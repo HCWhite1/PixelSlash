@@ -131,4 +131,5 @@ export interface HudState {
   points: number;
   equippedStyle: number;
   ownedStyles: number[];
+  laserFiring?: boolean;
 }

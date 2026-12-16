@@ -25,7 +25,7 @@ const COLOR_NAMES: readonly string[] = [
 
 const CHARGE_CIRCUMFERENCE = 2 * Math.PI * 26;
 const WS_CHARGE_CIRCUMFERENCE = 2 * Math.PI * 52;
-const MAX_DASH_PIPS = 5;
+const MAX_DASH_PIPS = 6;
 const STREAK_BANNER_TTL_MS = 2800;
 
 export interface HudCallbacks {
@@ -37,6 +37,10 @@ export interface HudCallbacks {
   onToggleMute: () => void;
   onSelectStyle: (styleId: number) => void;
   onBuyStyle: (styleId: number) => void;
+  onOpenForge: (initialStyleId: number) => void;
+  onCloseForge: () => void;
+  onForgePreviewChange: (styleId: number) => void;
+  onForgeDragRotate: (deltaRad: number) => void;
 }
 
 function hexToCss(hex: number): string {
@@ -68,8 +72,14 @@ function attackVerb(kind: number): string {
       return 'NOVA-BLASTED';
     case AttackKind.WorldSlash:
       return 'WORLD-SLASHED';
+    case AttackKind.LaserBeam:
+      return 'LASER-MELTED';
     case 200:
       return 'CORE-BLASTED';
+    case 201:
+      return 'INCINERATED';
+    case 202:
+      return 'ELECTROCUTED';
     case 255:
       return 'FELL INTO VOID';
     default:
@@ -99,6 +109,7 @@ export class HudController {
   private readonly killcamOverlay: HTMLElement;
   private readonly deathOverlay: HTMLElement;
   private readonly settingsOverlay: HTMLElement;
+  private readonly forgeOverlay: HTMLElement;
   private readonly helpCard: HTMLElement;
 
   // Menu elements
@@ -109,8 +120,30 @@ export class HudController {
   private readonly menuColorChip: HTMLElement;
   private readonly menuColorNameEl: HTMLElement;
   private readonly menuShopPtsEl: HTMLElement;
-  private readonly menuShopGridEl: HTMLElement;
-  private readonly menuShopToggleBtn: HTMLButtonElement;
+  private readonly menuLoadoutNameEl: HTMLElement;
+  private readonly menuLoadoutRoleEl: HTMLElement;
+  private readonly menuLoadoutDotEl: HTMLElement;
+  private readonly menuOpenForgeBtn: HTMLButtonElement;
+
+  // 3D Cyber-Forge Shop Page elements
+  private readonly forgePtsEl: HTMLElement;
+  private readonly forgeBackBtn: HTMLButtonElement;
+  private readonly forgePrevBtn: HTMLButtonElement;
+  private readonly forgeNextBtn: HTMLButtonElement;
+  private readonly forgeStageEl: HTMLElement;
+  private readonly forgeIndexEl: HTMLElement;
+  private readonly forgeRoleEl: HTMLElement;
+  private readonly forgeNameEl: HTMLElement;
+  private readonly forgeLoreEl: HTMLElement;
+  private readonly forgeStatusPillEl: HTMLElement;
+  private readonly forgeStatMeleeEl: HTMLElement;
+  private readonly forgeStatRangedEl: HTMLElement;
+  private readonly forgeStatMobilityEl: HTMLElement;
+  private readonly forgeStatDefenseEl: HTMLElement;
+  private readonly forgePerksEl: HTMLElement;
+  private readonly forgePriceEl: HTMLElement;
+  private readonly forgeActionBtn: HTMLButtonElement;
+  private readonly forgeStripEl: HTMLElement;
 
   // Active HUD elements
   private readonly crosshairWrapEl: HTMLElement;
@@ -183,8 +216,9 @@ export class HudController {
   private readonly settingsMuteBtn: HTMLButtonElement;
   private readonly settingsColorNameEl: HTMLElement;
   private readonly settingsShopPtsEl: HTMLElement;
-  private readonly settingsShopGridEl: HTMLElement;
-  private readonly settingsShopToggleBtn: HTMLButtonElement;
+  private readonly settingsLoadoutNameEl: HTMLElement;
+  private readonly settingsLoadoutDotEl: HTMLElement;
+  private readonly settingsOpenForgeBtn: HTMLButtonElement;
   private readonly pixelBtns: HTMLButtonElement[] = [];
 
   // Diff caches to avoid DOM thrashing
@@ -202,8 +236,14 @@ export class HudController {
   private lastHpTextKey = '';
   private lastShopKey = '';
   private lastHitHeavy = false;
-  private menuShopOpen = true;
-  private settingsShopOpen = true;
+  private forgeOpen = false;
+  private forgeReturnTarget: 'menu' | 'settings' = 'menu';
+  private forgePreviewStyle = 0;
+  private forgeDragging = false;
+  private forgeDragLastX = 0;
+  private shopPoints = 0;
+  private shopOwned: number[] = [0];
+  private shopEquipped = 0;
   private deathDurationS = RESPAWN_TIME_S;
   private slashAnimTimeout: number | null = null;
   private stylePopTimeout: number | null = null;
@@ -244,6 +284,7 @@ export class HudController {
     this.killcamOverlay = this.q('#ps-killcam-overlay');
     this.deathOverlay = this.q('#ps-death-overlay');
     this.settingsOverlay = this.q('#ps-settings-overlay');
+    this.forgeOverlay = this.q('#ps-forge-overlay');
     this.helpCard = this.q('#ps-help-card');
 
     // Menu elements
@@ -254,8 +295,30 @@ export class HudController {
     this.menuColorChip = this.q('#ps-menu-color-chip');
     this.menuColorNameEl = this.q('#ps-menu-color-name');
     this.menuShopPtsEl = this.q('#ps-menu-shop-pts');
-    this.menuShopGridEl = this.q('#ps-menu-shop-grid');
-    this.menuShopToggleBtn = this.q<HTMLButtonElement>('#ps-menu-shop-toggle');
+    this.menuLoadoutNameEl = this.q('#ps-menu-loadout-name');
+    this.menuLoadoutRoleEl = this.q('#ps-menu-loadout-role');
+    this.menuLoadoutDotEl = this.q('#ps-menu-loadout-dot');
+    this.menuOpenForgeBtn = this.q<HTMLButtonElement>('#ps-menu-open-forge');
+
+    // 3D Cyber-Forge elements
+    this.forgePtsEl = this.q('#ps-forge-pts');
+    this.forgeBackBtn = this.q<HTMLButtonElement>('#ps-forge-back');
+    this.forgePrevBtn = this.q<HTMLButtonElement>('#ps-forge-prev');
+    this.forgeNextBtn = this.q<HTMLButtonElement>('#ps-forge-next');
+    this.forgeStageEl = this.q('#ps-forge-stage');
+    this.forgeIndexEl = this.q('#ps-forge-index');
+    this.forgeRoleEl = this.q('#ps-forge-role');
+    this.forgeNameEl = this.q('#ps-forge-name');
+    this.forgeLoreEl = this.q('#ps-forge-lore');
+    this.forgeStatusPillEl = this.q('#ps-forge-status');
+    this.forgeStatMeleeEl = this.q('#ps-forge-stat-melee');
+    this.forgeStatRangedEl = this.q('#ps-forge-stat-ranged');
+    this.forgeStatMobilityEl = this.q('#ps-forge-stat-mobility');
+    this.forgeStatDefenseEl = this.q('#ps-forge-stat-defense');
+    this.forgePerksEl = this.q('#ps-forge-perks');
+    this.forgePriceEl = this.q('#ps-forge-price');
+    this.forgeActionBtn = this.q<HTMLButtonElement>('#ps-forge-action-btn');
+    this.forgeStripEl = this.q('#ps-forge-strip');
 
     // Active HUD elements
     this.crosshairWrapEl = this.q('#ps-crosshair-wrap');
@@ -331,8 +394,9 @@ export class HudController {
     this.settingsMuteBtn = this.q<HTMLButtonElement>('#ps-set-mute');
     this.settingsColorNameEl = this.q('#ps-set-color-name');
     this.settingsShopPtsEl = this.q('#ps-settings-shop-pts');
-    this.settingsShopGridEl = this.q('#ps-settings-shop-grid');
-    this.settingsShopToggleBtn = this.q<HTMLButtonElement>('#ps-settings-shop-toggle');
+    this.settingsLoadoutNameEl = this.q('#ps-settings-loadout-name');
+    this.settingsLoadoutDotEl = this.q('#ps-settings-loadout-dot');
+    this.settingsOpenForgeBtn = this.q<HTMLButtonElement>('#ps-settings-open-forge');
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-pixel-scale]').forEach((btn) => {
       this.pixelBtns.push(btn);
@@ -349,6 +413,7 @@ export class HudController {
   }
 
   public showMenu(): void {
+    this.closeForgeSilent();
     this.menuOverlay.classList.remove('ps-hidden');
     this.hudLayer.classList.add('ps-hidden');
     this.killcamOverlay.classList.add('ps-hidden');
@@ -368,6 +433,41 @@ export class HudController {
     this.hideSettings();
   }
 
+  public isForgeOpen(): boolean {
+    return this.forgeOpen;
+  }
+
+  public openForge(from: 'menu' | 'settings'): void {
+    this.forgeReturnTarget = from;
+    this.forgeOpen = true;
+    this.forgePreviewStyle = this.shopEquipped;
+    this.menuOverlay.classList.add('ps-hidden');
+    this.settingsOverlay.classList.add('ps-hidden');
+    this.hudLayer.classList.add('ps-hidden');
+    this.forgeOverlay.classList.remove('ps-hidden');
+    this.renderForgePanel();
+    this.callbacks.onOpenForge(this.forgePreviewStyle);
+  }
+
+  public closeForge(): void {
+    if (!this.forgeOpen) return;
+    this.closeForgeSilent();
+    if (this.forgeReturnTarget === 'settings') {
+      this.hudLayer.classList.remove('ps-hidden');
+      this.settingsOverlay.classList.remove('ps-hidden');
+      this.settingsOpen = true;
+    } else {
+      this.menuOverlay.classList.remove('ps-hidden');
+    }
+    this.callbacks.onCloseForge();
+  }
+
+  private closeForgeSilent(): void {
+    this.forgeOpen = false;
+    this.forgeDragging = false;
+    this.forgeOverlay.classList.add('ps-hidden');
+  }
+
   public syncShop(points: number, ownedStyles: readonly number[], equippedStyle: number): void {
     const safePts = Math.max(0, Math.floor(points));
     const ownedKey = ownedStyles.slice().sort((a, b) => a - b).join(',');
@@ -375,59 +475,108 @@ export class HudController {
     if (key === this.lastShopKey) return;
     this.lastShopKey = key;
 
+    this.shopPoints = safePts;
+    this.shopOwned = ownedStyles.slice();
+    this.shopEquipped = Math.max(0, Math.min(CURSOR_COSMETICS.length - 1, equippedStyle | 0));
+
     const ptsLabel = `${safePts} PTS`;
     this.menuShopPtsEl.textContent = ptsLabel;
     this.settingsShopPtsEl.textContent = ptsLabel;
+    this.forgePtsEl.textContent = ptsLabel;
 
-    const ownedSet = new Set(ownedStyles);
-    const html = CURSOR_COSMETICS.map((item) => {
-      const isEquipped = equippedStyle === item.id;
-      const isOwned = ownedSet.has(item.id);
-      const canAfford = safePts >= item.cost;
+    const eq = CURSOR_COSMETICS[this.shopEquipped] ?? CURSOR_COSMETICS[0];
+    this.menuLoadoutNameEl.textContent = eq.name;
+    this.menuLoadoutRoleEl.textContent = eq.role;
+    this.menuLoadoutDotEl.style.background = eq.badgeColor;
+    this.menuLoadoutDotEl.style.boxShadow = `0 0 10px ${eq.badgeColor}`;
 
-      let btnClass = 'ps-shop-btn';
-      let btnLabel = '';
-      let disabled = false;
-      let action = 'equip';
+    this.settingsLoadoutNameEl.textContent = eq.name;
+    this.settingsLoadoutDotEl.style.background = eq.badgeColor;
+    this.settingsLoadoutDotEl.style.boxShadow = `0 0 8px ${eq.badgeColor}`;
 
-      if (isEquipped) {
-        btnClass += ' is-equipped';
-        btnLabel = 'EQUIPPED';
-        disabled = true;
-      } else if (isOwned) {
-        btnClass += ' is-equip';
-        btnLabel = 'EQUIP';
-        action = 'equip';
-      } else {
-        btnClass += ' is-unlock';
-        btnLabel = item.cost === 0 ? 'UNLOCK (FREE)' : `UNLOCK (${item.cost} PTS)`;
-        action = 'buy';
-        disabled = !canAfford;
-      }
+    if (this.forgeOpen) {
+      this.renderForgePanel();
+    }
+  }
 
-      return `<div class="ps-shop-card${isEquipped ? ' is-equipped' : ''}">
-        <div>
-          <div class="ps-shop-card-top">
-            <span class="ps-shop-swatch" style="background:${item.badgeColor};box-shadow:0 0 8px ${item.badgeColor}"></span>
-            <span class="ps-shop-name">${escapeHtml(item.name)}</span>
-          </div>
-          <div class="ps-shop-desc">${escapeHtml(item.desc)}</div>
-        </div>
-        <button
-          type="button"
-          class="${btnClass}"
-          data-shop-action="${action}"
-          data-style-id="${item.id}"
-          ${disabled ? 'disabled' : ''}
-        >${btnLabel}</button>
-      </div>`;
+  private selectForgePreview(nextIndex: number): void {
+    const count = CURSOR_COSMETICS.length;
+    this.forgePreviewStyle = ((nextIndex % count) + count) % count;
+    this.renderForgePanel();
+    this.callbacks.onForgePreviewChange(this.forgePreviewStyle);
+  }
+
+  private renderForgePanel(): void {
+    const spec = CURSOR_COSMETICS[this.forgePreviewStyle] ?? CURSOR_COSMETICS[0];
+    const ownedSet = new Set(this.shopOwned);
+    const isEquipped = this.shopEquipped === spec.id;
+    const isOwned = ownedSet.has(spec.id);
+    const canAfford = this.shopPoints >= spec.cost;
+
+    this.forgeOverlay.style.setProperty('--forge-accent', spec.badgeColor);
+    this.forgeIndexEl.textContent = `MODEL 0${spec.id + 1} / 0${CURSOR_COSMETICS.length}`;
+    this.forgeRoleEl.textContent = spec.role;
+    this.forgeNameEl.textContent = spec.name;
+    this.forgeLoreEl.textContent = spec.lore;
+
+    this.forgeStatusPillEl.className = 'ps-forge-status-pill';
+    if (isEquipped) {
+      this.forgeStatusPillEl.textContent = '✓ EQUIPPED';
+      this.forgeStatusPillEl.classList.add('is-equipped');
+    } else if (isOwned) {
+      this.forgeStatusPillEl.textContent = 'OWNED';
+      this.forgeStatusPillEl.classList.add('is-owned');
+    } else {
+      this.forgeStatusPillEl.textContent = 'LOCKED';
+      this.forgeStatusPillEl.classList.add('is-locked');
+    }
+
+    this.forgeStatMeleeEl.style.width = `${spec.statBars.melee}%`;
+    this.forgeStatRangedEl.style.width = `${spec.statBars.ranged}%`;
+    this.forgeStatMobilityEl.style.width = `${spec.statBars.mobility}%`;
+    this.forgeStatDefenseEl.style.width = `${spec.statBars.defense}%`;
+
+    this.forgePerksEl.innerHTML = spec.perks
+      .map((perk) => {
+        const icon = perk.kind === 'buff' ? '+' : perk.kind === 'special' ? '⚡' : '−';
+        return `<li class="ps-forge-perk is-${perk.kind}"><span class="ps-forge-perk-ic">${icon}</span><span>${escapeHtml(perk.text)}</span></li>`;
+      })
+      .join('');
+
+    this.forgePriceEl.textContent = spec.cost === 0 ? 'FREE BASELINE' : `${spec.cost} PTS`;
+
+    this.forgeActionBtn.className = 'ps-forge-cta';
+    if (isEquipped) {
+      this.forgeActionBtn.textContent = '✓ CURRENTLY EQUIPPED';
+      this.forgeActionBtn.classList.add('is-equipped');
+      this.forgeActionBtn.disabled = true;
+    } else if (isOwned) {
+      this.forgeActionBtn.textContent = `EQUIP ${spec.name}`;
+      this.forgeActionBtn.classList.add('is-equip');
+      this.forgeActionBtn.disabled = false;
+    } else {
+      this.forgeActionBtn.textContent = canAfford
+        ? `⚒ FORGE CURSOR (${spec.cost} PTS)`
+        : `NEED ${spec.cost} PTS (1 KILL = 1 PT)`;
+      this.forgeActionBtn.classList.add(canAfford ? 'is-craft' : 'is-locked');
+      this.forgeActionBtn.disabled = !canAfford;
+    }
+
+    this.forgeStripEl.innerHTML = CURSOR_COSMETICS.map((item) => {
+      const sel = item.id === this.forgePreviewStyle;
+      const eq = item.id === this.shopEquipped;
+      const own = ownedSet.has(item.id);
+      const tag = eq ? 'EQ' : own ? 'OWN' : `${item.cost}P`;
+      return `<button type="button" class="ps-forge-slot${sel ? ' is-selected' : ''}${eq ? ' is-equipped' : ''}" data-forge-slot="${item.id}">
+        <span class="ps-forge-slot-dot" style="background:${item.badgeColor};box-shadow:0 0 8px ${item.badgeColor}"></span>
+        <span class="ps-forge-slot-name">${escapeHtml(item.name)}</span>
+        <span class="ps-forge-slot-tag">${tag}</span>
+      </button>`;
     }).join('');
-
-    this.menuShopGridEl.innerHTML = html;
-    this.settingsShopGridEl.innerHTML = html;
   }
 
   public enterGame(): void {
+    this.closeForgeSilent();
     this.menuOverlay.classList.add('ps-hidden');
     this.hudLayer.classList.remove('ps-hidden');
     this.hideSettings();
@@ -693,6 +842,7 @@ export class HudController {
     this.killcamOverlay.classList.add('ps-hidden');
 
     // 1. Crosshair Charge Rings (World Slash 5s big ring vs standard Flash Wave ring)
+    this.crosshairEl.classList.toggle('is-laser-firing', Boolean(state.laserFiring && !state.dead));
     const wsCharging = !state.dead && state.hasWorldSlash && state.worldSlashCharge > 0.005;
     const wsReady = wsCharging && state.worldSlashCharge >= 0.99;
 
@@ -938,7 +1088,35 @@ export class HudController {
     }
   }
 
+  private readonly handleForgeKeyDown = (e: KeyboardEvent): void => {
+    if (!this.forgeOpen) return;
+    if (e.key === 'ArrowLeft' || e.code === 'KeyA') {
+      e.preventDefault();
+      this.selectForgePreview(this.forgePreviewStyle - 1);
+    } else if (e.key === 'ArrowRight' || e.code === 'KeyD') {
+      e.preventDefault();
+      this.selectForgePreview(this.forgePreviewStyle + 1);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      this.closeForge();
+    }
+  };
+
+  private readonly handleForgeMouseMove = (e: MouseEvent): void => {
+    if (!this.forgeDragging || !this.forgeOpen) return;
+    const dx = e.clientX - this.forgeDragLastX;
+    this.forgeDragLastX = e.clientX;
+    this.callbacks.onForgeDragRotate(dx * 0.014);
+  };
+
+  private readonly handleForgeMouseUp = (): void => {
+    this.forgeDragging = false;
+  };
+
   public dispose(): void {
+    window.removeEventListener('keydown', this.handleForgeKeyDown);
+    window.removeEventListener('mousemove', this.handleForgeMouseMove);
+    window.removeEventListener('mouseup', this.handleForgeMouseUp);
     if (this.slashAnimTimeout !== null) window.clearTimeout(this.slashAnimTimeout);
     if (this.stylePopTimeout !== null) window.clearTimeout(this.stylePopTimeout);
     this.root.innerHTML = '';
@@ -993,32 +1171,38 @@ export class HudController {
       this.callbacks.onSettingsChange({ sfxVolume: parseFloat(this.sfxRange.value) / 100 });
     });
 
-    const handleShopClick = (e: MouseEvent) => {
-      const target = e.target instanceof Element ? e.target.closest<HTMLButtonElement>('[data-shop-action]') : null;
-      if (!target || target.disabled) return;
-      const styleId = Number(target.dataset.styleId);
-      if (!Number.isFinite(styleId)) return;
-      if (target.dataset.shopAction === 'buy') {
-        this.callbacks.onBuyStyle(styleId);
-      } else if (target.dataset.shopAction === 'equip') {
-        this.callbacks.onSelectStyle(styleId);
+    this.menuOpenForgeBtn.addEventListener('click', () => this.openForge('menu'));
+    this.settingsOpenForgeBtn.addEventListener('click', () => this.openForge('settings'));
+    this.forgeBackBtn.addEventListener('click', () => this.closeForge());
+    this.forgePrevBtn.addEventListener('click', () => this.selectForgePreview(this.forgePreviewStyle - 1));
+    this.forgeNextBtn.addEventListener('click', () => this.selectForgePreview(this.forgePreviewStyle + 1));
+
+    this.forgeActionBtn.addEventListener('click', () => {
+      if (this.forgeActionBtn.disabled) return;
+      const ownedSet = new Set(this.shopOwned);
+      if (ownedSet.has(this.forgePreviewStyle)) {
+        this.callbacks.onSelectStyle(this.forgePreviewStyle);
+      } else {
+        this.callbacks.onBuyStyle(this.forgePreviewStyle);
       }
-    };
-
-    this.menuShopGridEl.addEventListener('click', handleShopClick);
-    this.settingsShopGridEl.addEventListener('click', handleShopClick);
-
-    this.menuShopToggleBtn.addEventListener('click', () => {
-      this.menuShopOpen = !this.menuShopOpen;
-      this.menuShopGridEl.classList.toggle('ps-hidden', !this.menuShopOpen);
-      this.menuShopToggleBtn.textContent = this.menuShopOpen ? 'HIDE' : 'OPEN';
     });
 
-    this.settingsShopToggleBtn.addEventListener('click', () => {
-      this.settingsShopOpen = !this.settingsShopOpen;
-      this.settingsShopGridEl.classList.toggle('ps-hidden', !this.settingsShopOpen);
-      this.settingsShopToggleBtn.textContent = this.settingsShopOpen ? 'HIDE' : 'OPEN';
+    this.forgeStripEl.addEventListener('click', (e: MouseEvent) => {
+      const btn = e.target instanceof Element ? e.target.closest<HTMLButtonElement>('[data-forge-slot]') : null;
+      if (!btn) return;
+      const idx = Number(btn.dataset.forgeSlot);
+      if (Number.isFinite(idx)) this.selectForgePreview(idx);
     });
+
+    this.forgeStageEl.addEventListener('mousedown', (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      this.forgeDragging = true;
+      this.forgeDragLastX = e.clientX;
+    });
+
+    window.addEventListener('keydown', this.handleForgeKeyDown);
+    window.addEventListener('mousemove', this.handleForgeMouseMove);
+    window.addEventListener('mouseup', this.handleForgeMouseUp);
   }
 
   private getSanitizedName(): string {
@@ -1098,20 +1282,94 @@ export class HudController {
             <div class="ps-ctrl-item"><span>Meteor Slam / Nova</span><span class="ps-kbd">MOLETTE ↓ / F</span></div>
           </div>
 
-          <div class="ps-shop-section">
-            <div class="ps-shop-head">
-              <div class="ps-shop-title-wrap">
-                <span class="ps-shop-title">CURSOR SHOP</span>
+          <div class="ps-loadout-bar">
+            <div class="ps-loadout-info">
+              <div class="ps-loadout-eyebrow">
+                <span>ACTIVE CURSOR KIT</span>
                 <span id="ps-menu-shop-pts" class="ps-shop-pts-pill">0 PTS</span>
-                <span class="ps-shop-sub">1 KILL = 1 PT</span>
               </div>
-              <button id="ps-menu-shop-toggle" type="button" class="ps-shop-toggle-btn">HIDE</button>
+              <div class="ps-loadout-title-row">
+                <span id="ps-menu-loadout-dot" class="ps-shop-swatch"></span>
+                <span id="ps-menu-loadout-name" class="ps-loadout-name">PIXEL CLASSIC</span>
+              </div>
+              <div id="ps-menu-loadout-role" class="ps-loadout-role">BALANCED ALL-ROUNDER</div>
             </div>
-            <div id="ps-menu-shop-grid" class="ps-shop-grid"></div>
+            <button id="ps-menu-open-forge" type="button" class="ps-forge-entry-btn">
+              <span class="ps-forge-entry-icon">⚒</span>
+              <span>3D CYBER-FORGE SHOP</span>
+            </button>
           </div>
 
           <button id="ps-play-btn" type="button" class="ps-play-btn">DROP IN [CLICK]</button>
         </div>
+      </div>
+
+      <!-- FULL-SCREEN 3D FUTURISTIC BLACKSMITH / CYBER-FORGE SHOP PAGE -->
+      <div id="ps-forge-overlay" class="ps-forge-overlay ps-hidden">
+        <div class="ps-forge-topbar">
+          <div class="ps-forge-brand">
+            <span class="ps-forge-brand-tag">⚒ CYBER-FORGE // 3D ARMORY</span>
+            <span class="ps-forge-brand-sub">NEON BLACKSMITH — DRAG TO ROTATE • ◀ ▶ TO BROWSE</span>
+          </div>
+          <div class="ps-forge-topbar-right">
+            <div class="ps-forge-balance">
+              <span class="ps-forge-balance-lbl">FORGE CREDITS</span>
+              <span id="ps-forge-pts" class="ps-shop-pts-pill">0 PTS</span>
+              <span class="ps-shop-sub">1 KILL = 1 PT</span>
+            </div>
+            <button id="ps-forge-back" type="button" class="ps-secondary-btn ps-forge-back-btn">← BACK [ESC]</button>
+          </div>
+        </div>
+
+        <div class="ps-forge-main">
+          <div id="ps-forge-stage" class="ps-forge-stage" title="Drag left or right to rotate cursor">
+            <button id="ps-forge-prev" type="button" class="ps-forge-arrow ps-forge-arrow-l" aria-label="Previous cursor">◀</button>
+            <div class="ps-forge-stage-hint">DRAG TO INSPECT 3D MODEL</div>
+            <button id="ps-forge-next" type="button" class="ps-forge-arrow ps-forge-arrow-r" aria-label="Next cursor">▶</button>
+          </div>
+
+          <aside class="ps-forge-spec-card">
+            <div class="ps-forge-spec-head">
+              <span id="ps-forge-index" class="ps-forge-index">MODEL 01 / 06</span>
+              <span id="ps-forge-status" class="ps-forge-status-pill is-equipped">✓ EQUIPPED</span>
+            </div>
+            <div id="ps-forge-role" class="ps-forge-role">BALANCED ALL-ROUNDER</div>
+            <h2 id="ps-forge-name" class="ps-forge-name">PIXEL CLASSIC</h2>
+            <p id="ps-forge-lore" class="ps-forge-lore">"Forged from pure neon silicon."</p>
+
+            <div class="ps-forge-stats">
+              <div class="ps-forge-stat-row">
+                <span>MELEE</span>
+                <div class="ps-forge-stat-track"><div id="ps-forge-stat-melee" class="ps-forge-stat-fill"></div></div>
+              </div>
+              <div class="ps-forge-stat-row">
+                <span>RANGED</span>
+                <div class="ps-forge-stat-track"><div id="ps-forge-stat-ranged" class="ps-forge-stat-fill"></div></div>
+              </div>
+              <div class="ps-forge-stat-row">
+                <span>MOBILITY</span>
+                <div class="ps-forge-stat-track"><div id="ps-forge-stat-mobility" class="ps-forge-stat-fill"></div></div>
+              </div>
+              <div class="ps-forge-stat-row">
+                <span>DEFENSE</span>
+                <div class="ps-forge-stat-track"><div id="ps-forge-stat-defense" class="ps-forge-stat-fill"></div></div>
+              </div>
+            </div>
+
+            <div class="ps-forge-perks-title">COMBAT KIT MODIFIERS</div>
+            <ul id="ps-forge-perks" class="ps-forge-perks"></ul>
+
+            <div class="ps-forge-footer">
+              <div class="ps-forge-price-row">
+                <span>FORGE COST</span>
+                <span id="ps-forge-price" class="ps-forge-price">FREE BASELINE</span>
+              </div>
+              <button id="ps-forge-action-btn" type="button" class="ps-forge-cta is-equipped" disabled>✓ CURRENTLY EQUIPPED</button>
+            </div>
+          </aside>
+        </div>
+
+        <div id="ps-forge-strip" class="ps-forge-strip"></div>
       </div>
 
       <!-- ACTIVE HUD -->
@@ -1195,6 +1453,7 @@ export class HudController {
                 <div id="ps-dash-pip-2" class="ps-dash-pip is-ready"></div>
                 <div id="ps-dash-pip-3" class="ps-dash-pip is-bonus ps-hidden"></div>
                 <div id="ps-dash-pip-4" class="ps-dash-pip is-bonus ps-hidden"></div>
+                <div id="ps-dash-pip-5" class="ps-dash-pip is-bonus ps-hidden"></div>
               </div>
               <div class="ps-dash-recharge-track">
                 <div id="ps-dash-recharge-fill" class="ps-dash-recharge-fill"></div>
@@ -1362,16 +1621,21 @@ export class HudController {
             </div>
           </div>
 
-          <div class="ps-shop-section">
-            <div class="ps-shop-head">
-              <div class="ps-shop-title-wrap">
-                <span class="ps-shop-title">CURSOR SHOP</span>
+          <div class="ps-loadout-bar is-compact">
+            <div class="ps-loadout-info">
+              <div class="ps-loadout-eyebrow">
+                <span>CURSOR KIT</span>
                 <span id="ps-settings-shop-pts" class="ps-shop-pts-pill">0 PTS</span>
-                <span class="ps-shop-sub">1 KILL = 1 PT</span>
               </div>
-              <button id="ps-settings-shop-toggle" type="button" class="ps-shop-toggle-btn">HIDE</button>
+              <div class="ps-loadout-title-row">
+                <span id="ps-settings-loadout-dot" class="ps-shop-swatch"></span>
+                <span id="ps-settings-loadout-name" class="ps-loadout-name">PIXEL CLASSIC</span>
+              </div>
             </div>
-            <div id="ps-settings-shop-grid" class="ps-shop-grid"></div>
+            <button id="ps-settings-open-forge" type="button" class="ps-forge-entry-btn">
+              <span class="ps-forge-entry-icon">⚒</span>
+              <span>OPEN 3D SHOP</span>
+            </button>
           </div>
 
           <div class="ps-settings-actions">

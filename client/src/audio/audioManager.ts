@@ -14,12 +14,23 @@ interface WorldSlashChargeNodes {
   masterGain: GainNode;
 }
 
+interface LaserBeamNodes {
+  oscCore: OscillatorNode;
+  oscHarm: OscillatorNode;
+  lfo: OscillatorNode;
+  lfoGain: GainNode;
+  filter: BiquadFilterNode;
+  noiseSrc: AudioBufferSourceNode | null;
+  masterGain: GainNode;
+}
+
 export class AudioManager {
   private settings: GameSettings;
   private ctx: AudioContext | null = null;
   private sfxMaster: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
   private wsChargeNodes: WorldSlashChargeNodes | null = null;
+  private laserNodes: LaserBeamNodes | null = null;
   private bgm: HTMLAudioElement;
   private bgmStarted = false;
 
@@ -49,6 +60,7 @@ export class AudioManager {
 
   public dispose(): void {
     this.stopWorldSlashCharge();
+    this.stopLaserBeam();
     this.bgm.pause();
     this.bgm.src = '';
     if (this.ctx) {
@@ -599,6 +611,139 @@ export class AudioManager {
       this.playTone('sawtooth', 880, 1760, 0.2, 0.16, 0.05);
       this.playNoiseBurst(0.2, 1400, 3800, 0.18, 'bandpass', 1.4);
     }
+  }
+
+  public startLaserBeam(): void {
+    if (this.laserNodes) return;
+    const ctx = this.readySfx();
+    if (!ctx || !this.sfxMaster) return;
+
+    const now = ctx.currentTime;
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(0.001, now);
+    masterGain.gain.linearRampToValueAtTime(0.14, now + 0.045);
+    masterGain.connect(this.sfxMaster);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1650, now);
+    filter.Q.setValueAtTime(2.6, now);
+    filter.connect(masterGain);
+
+    const oscCore = ctx.createOscillator();
+    oscCore.type = 'sawtooth';
+    oscCore.frequency.setValueAtTime(420, now);
+    const coreGain = ctx.createGain();
+    coreGain.gain.setValueAtTime(0.45, now);
+    oscCore.connect(coreGain);
+    coreGain.connect(filter);
+
+    const oscHarm = ctx.createOscillator();
+    oscHarm.type = 'triangle';
+    oscHarm.frequency.setValueAtTime(840, now);
+    const harmGain = ctx.createGain();
+    harmGain.gain.setValueAtTime(0.32, now);
+    oscHarm.connect(harmGain);
+    harmGain.connect(masterGain);
+
+    const lfo = ctx.createOscillator();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(28, now);
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.setValueAtTime(18, now);
+    lfo.connect(lfoGain);
+    lfoGain.connect(oscCore.frequency);
+    lfoGain.connect(oscHarm.frequency);
+
+    let noiseSrc: AudioBufferSourceNode | null = null;
+    if (this.noiseBuffer) {
+      noiseSrc = ctx.createBufferSource();
+      noiseSrc.buffer = this.noiseBuffer;
+      noiseSrc.loop = true;
+      const nFilter = ctx.createBiquadFilter();
+      nFilter.type = 'highpass';
+      nFilter.frequency.setValueAtTime(2800, now);
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.22, now);
+      noiseSrc.connect(nFilter);
+      nFilter.connect(nGain);
+      nGain.connect(masterGain);
+      noiseSrc.start(now);
+    }
+
+    oscCore.start(now);
+    oscHarm.start(now);
+    lfo.start(now);
+
+    this.laserNodes = {
+      oscCore,
+      oscHarm,
+      lfo,
+      lfoGain,
+      filter,
+      noiseSrc,
+      masterGain,
+    };
+  }
+
+  public stopLaserBeam(): void {
+    const nodes = this.laserNodes;
+    if (!nodes) return;
+    this.laserNodes = null;
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    try {
+      nodes.masterGain.gain.cancelScheduledValues(now);
+      nodes.masterGain.gain.setValueAtTime(Math.max(0.001, nodes.masterGain.gain.value), now);
+      nodes.masterGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.055);
+      const stopAt = now + 0.07;
+      nodes.oscCore.stop(stopAt);
+      nodes.oscHarm.stop(stopAt);
+      nodes.lfo.stop(stopAt);
+      if (nodes.noiseSrc) nodes.noiseSrc.stop(stopAt);
+      window.setTimeout(() => {
+        try {
+          nodes.masterGain.disconnect();
+        } catch {
+          // Ignore
+        }
+      }, 110);
+    } catch {
+      // Ignore
+    }
+  }
+
+  public playForgeCycle(): void {
+    this.ensureContext();
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    // Crisp holographic mechanical ratchet click
+    this.playTone('triangle', 540, 880, 0.055, 0.12, 0);
+    this.playTone('square', 1080, 740, 0.04, 0.06, 0.02);
+  }
+
+  public playForgeEquip(): void {
+    this.ensureContext();
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    // Magnetic lock-in chime
+    this.playTone('triangle', 440, 660, 0.07, 0.14, 0);
+    this.playTone('sine', 880, 1320, 0.14, 0.15, 0.05);
+    this.playNoiseBurst(0.08, 3200, 1200, 0.09, 'highpass', 1.4);
+  }
+
+  public playForgeCraft(): void {
+    this.ensureContext();
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    // Futuristic blacksmith anvil clang + plasma steam quench + triumph triad
+    this.playTone('square', 1620, 1180, 0.24, 0.19, 0);
+    this.playTone('triangle', 2440, 1860, 0.28, 0.16, 0.006);
+    this.playTone('sine', 210, 62, 0.26, 0.28, 0);
+    this.playNoiseBurst(0.32, 4800, 900, 0.22, 'bandpass', 1.2);
+    this.playTone('sawtooth', 523.25, 523.25, 0.14, 0.12, 0.14);
+    this.playTone('sawtooth', 659.25, 659.25, 0.14, 0.13, 0.2);
+    this.playTone('triangle', 1046.5, 1318.5, 0.34, 0.17, 0.26);
   }
 
   private ensureContext(): void {

@@ -12,6 +12,7 @@ import {
   AttackKind,
   CURSOR_COLORS,
   CURSOR_COSMETICS,
+  CursorStyleId,
   DESTRUCTIBLE_REGEN_MS,
   FLAG_BOT,
   FLAG_DEAD,
@@ -67,6 +68,8 @@ import {
 } from '../shared/protocol.js';
 import { BOT_NAMES } from '../server/bots.js';
 import {
+  KILL_KIND_AURA,
+  KILL_KIND_CHAIN,
   KILL_KIND_VOID,
   PixelSlashServer,
   STATE_RATE_LIMIT,
@@ -480,7 +483,7 @@ describe('websocket gameplay (2 real clients)', () => {
 
   it('joins: WELCOME, DESTRUCTIBLES_FULL, ROSTER_ADD both ways, SNAPSHOT, unique assigned colors', async () => {
     c1 = await TestClient.connect(port);
-    const id1 = await c1.join('Alpha', 1);
+    const id1 = await c1.join('Alpha', 0);
     expect(id1).toBeGreaterThan(0);
     const welcome = c1.all(MSG_WELCOME, decodeWelcome)[0];
     expect(welcome.tickHz).toBe(20);
@@ -493,7 +496,7 @@ describe('websocket gameplay (2 real clients)', () => {
 
     const mark1 = c1.mark();
     c2 = await TestClient.connect(port);
-    const id2 = await c2.join('Bravo', 1);
+    const id2 = await c2.join('Bravo', 0);
     expect(id2).not.toBe(id1);
     const color1 = c1.welcomeColor();
     const color2 = c2.welcomeColor();
@@ -504,7 +507,7 @@ describe('websocket gameplay (2 real clients)', () => {
       id: id1,
       colorIndex: color1,
       isBot: false,
-      cursorStyle: 1,
+      cursorStyle: 0,
       name: 'Alpha',
     });
     const rosterForC1 = await c1.waitFor(MSG_ROSTER_ADD, decodeRosterAdd, (r) => r.id === id2, mark1);
@@ -512,7 +515,7 @@ describe('websocket gameplay (2 real clients)', () => {
       id: id2,
       colorIndex: color2,
       isBot: false,
-      cursorStyle: 1,
+      cursorStyle: 0,
       name: 'Bravo',
     });
 
@@ -949,13 +952,113 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     expect(sim.server.getActor(killer.id)?.hp).toBe(MAX_HP);
   });
 
+  it('enforces all 6 cursor kits authoritatively on the server', () => {
+    const sim = makeSim();
+
+    // 1. Mecha Overlord: spawns with 125 HP, -10% LMB (22), +10% RMB
+    const mecha = sim.join('Mecha', CursorStyleId.Robot);
+    const dummy = sim.join('Dummy', CursorStyleId.Classic);
+    expect(sim.server.getActor(mecha.id)?.hp).toBe(MAX_HP + 25);
+    expect(sim.server.getActor(dummy.id)?.hp).toBe(MAX_HP);
+
+    sim.server.teleportActor(mecha.id, 10, 0, -44);
+    sim.server.teleportActor(dummy.id, 10, 0, -46);
+    sendState(mecha.conn, 10, 0, -44);
+    sendState(dummy.conn, 10, 0, -46);
+    sendAttack(mecha.conn, AttackKind.Slash1, [10, 1.5, -44], [0, 0, -1]);
+    expect(sim.server.getActor(dummy.id)?.hp).toBe(MAX_HP - Math.round(24 * 0.9));
+
+    sim.advance(ATTACK_SPECS[AttackKind.FlashWave].cooldownMs + 50);
+    const hpBeforeWave = sim.server.getActor(dummy.id)!.hp;
+    sendAttack(mecha.conn, AttackKind.FlashWave, [10, 1.5, -44], [0, 0, -1], 0);
+    expect(sim.server.getActor(dummy.id)?.hp).toBe(hpBeforeWave - Math.round(14 * 1.1));
+
+    // 2. Solar Inferno: +15% LMB (28) + 5 DPS passive fire aura within 6.5m
+    const solar = sim.join('Solar', CursorStyleId.Flame);
+    const target2 = sim.join('BurnTarget', CursorStyleId.Classic);
+    sim.server.teleportActor(solar.id, -10, 0, -44);
+    sim.server.teleportActor(target2.id, -10, 0, -47);
+    sendState(solar.conn, -10, 0, -44);
+    sendState(target2.conn, -10, 0, -47);
+
+    sendAttack(solar.conn, AttackKind.Slash1, [-10, 1.5, -44], [0, 0, -1]);
+    expect(sim.server.getActor(target2.id)?.hp).toBe(MAX_HP - Math.round(24 * 1.15));
+
+    const hpBeforeAura = sim.server.getActor(target2.id)!.hp;
+    sim.advance(1050);
+    sim.tick();
+    expect(sim.server.getActor(target2.id)?.hp).toBe(hpBeforeAura - 5);
+    const auraHit = target2.sink.of(MSG_HIT, decodeHit).at(-1)!;
+    expect(auraHit.attackKind).toBe(KILL_KIND_AURA);
+    expect(auraHit.damage).toBe(5);
+
+    // 3. Prism Hyper-Laser: LMB & FlashWave rejected, LaserBeam hits continuously at 10 Hz
+    const laser = sim.join('Laser', CursorStyleId.Laser);
+    const target3 = sim.join('LaserTarget', CursorStyleId.Classic);
+    sim.server.teleportActor(laser.id, 28, 0, -44);
+    sim.server.teleportActor(target3.id, 28, 0, -47);
+    sendState(laser.conn, 28, 0, -44);
+    sendState(target3.conn, 28, 0, -47);
+
+    sendAttack(laser.conn, AttackKind.Slash1, [28, 1.5, -44], [0, 0, -1]);
+    sendAttack(laser.conn, AttackKind.FlashWave, [28, 1.5, -44], [0, 0, -1], 1);
+    expect(sim.server.getActor(target3.id)?.hp).toBe(MAX_HP);
+
+    sendAttack(laser.conn, AttackKind.LaserBeam, [28, 1.5, -44], [0, 0, -1]);
+    expect(sim.server.getActor(target3.id)?.hp).toBe(MAX_HP - 4);
+    sim.advance(105);
+    sendAttack(laser.conn, AttackKind.LaserBeam, [28, 1.5, -44], [0, 0, -1]);
+    expect(sim.server.getActor(target3.id)?.hp).toBe(MAX_HP - 8);
+
+    // Classic cannot spoof LaserBeam
+    sendAttack(dummy.conn, AttackKind.LaserBeam, [10, 1.5, -46], [0, 0, 1]);
+    expect(sim.server.getActor(mecha.id)?.hp).toBe(MAX_HP + 25);
+
+    // 4. Thunder Volt: -10% direct dmg + 35% chain lightning to nearby enemy within 9m (outside melee reach)
+    const volt = sim.join('Volt', CursorStyleId.Electric);
+    const v1 = sim.join('VoltPrimary', CursorStyleId.Classic);
+    const v2 = sim.join('VoltChained', CursorStyleId.Classic);
+    sim.server.teleportActor(volt.id, 0, 0, 44);
+    sim.server.teleportActor(v1.id, 0, 0, 41);
+    sim.server.teleportActor(v2.id, 6, 0, 41);
+    sendState(volt.conn, 0, 0, 44);
+    sendState(v1.conn, 0, 0, 41);
+    sendState(v2.conn, 6, 0, 41);
+    sendAttack(volt.conn, AttackKind.Slash1, [0, 1.5, 44], [0, 0, -1]);
+    const directVoltDmg = Math.round(24 * 0.9);
+    expect(sim.server.getActor(v1.id)?.hp).toBe(MAX_HP - directVoltDmg);
+    expect(sim.server.getActor(v2.id)?.hp).toBe(MAX_HP - Math.round(directVoltDmg * 0.35));
+    expect(v2.sink.of(MSG_HIT, decodeHit).at(-1)?.attackKind).toBe(KILL_KIND_CHAIN);
+
+    // 5. Ronin Katana: rejects FlashWave, +25% LMB dmg (30), +25% reach (hits at 6.1m > standard 5.35m), rapid dual-slash cadence
+    const ronin = sim.join('Ronin', CursorStyleId.Katana);
+    const rTarget = sim.join('RoninTarget', CursorStyleId.Classic);
+    sim.server.teleportActor(ronin.id, -28, 0, 44);
+    sim.server.teleportActor(rTarget.id, -28, 0, 37.9); // 6.1m away (beyond Classic Slash1 4.8+0.55=5.35m, inside Katana 6.0+0.55=6.55m)
+    sendState(ronin.conn, -28, 0, 44);
+    sendState(rTarget.conn, -28, 0, 37.9);
+
+    sendAttack(ronin.conn, AttackKind.FlashWave, [-28, 1.5, 44], [0, 0, -1], 1);
+    expect(sim.server.getActor(rTarget.id)?.hp).toBe(MAX_HP);
+
+    sendAttack(ronin.conn, AttackKind.Slash1, [-28, 1.5, 44], [0, 0, -1]);
+    expect(sim.server.getActor(rTarget.id)?.hp).toBe(MAX_HP - 30);
+
+    // Stackable dual-hand cadence (Slash2 immediately after Slash1, then Slash1 again after 120ms)
+    sendAttack(ronin.conn, AttackKind.Slash2, [-28, 1.5, 44], [0, 0, -1]);
+    expect(sim.server.getActor(rTarget.id)?.hp).toBe(MAX_HP - 30 - Math.round(26 * 1.25));
+    sim.advance(120);
+    sendAttack(ronin.conn, AttackKind.Slash1, [-28, 1.5, 44], [0, 0, -1]);
+    expect(sim.server.getActor(rTarget.id)?.hp).toBe(MAX_HP - 30 - Math.round(26 * 1.25) - 30);
+  });
+
   it('Shield orb grants +150 overhealth (up to MAX_OVERHEALTH_HP), respawns, and is preserved on kill', () => {
     const sim = makeSim();
     const shieldPickup = getArenaData().pickups.find((p) => p.kind === PickupKind.Shield)!;
     expect(shieldPickup).toBeDefined();
 
     const p1 = sim.join('ShieldOne', 0, true);
-    const p2 = sim.join('TargetTwo', 1, true);
+    const p2 = sim.join('TargetTwo', 0, true);
 
     const initialPickups = p1.sink.of(MSG_PICKUPS_FULL, decodePickupsFull)[0];
     expect(initialPickups).toBeDefined();
@@ -1001,7 +1104,7 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     expect(wsPickup).toBeDefined();
 
     const attacker = sim.join('Vergil', 0, true);
-    const shielded = sim.join('Tank', 1, true);
+    const shielded = sim.join('Tank', 0, true);
 
     // Un-orbed World Slash must be rejected by server
     sim.server.teleportActor(attacker.id, -20, 0, 0);
