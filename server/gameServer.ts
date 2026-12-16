@@ -12,7 +12,7 @@ import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { performance } from 'node:perf_hooks';
 import { WebSocketServer, type RawData, type WebSocket } from 'ws';
-import { getArenaData, type SpawnPoint, type Vec3Like } from '../shared/arena.js';
+import { CENTER_SPAWNS, getArenaData, type SpawnPoint, type Vec3Like } from '../shared/arena.js';
 import {
   ATTACK_SPECS,
   computeAttackDamage,
@@ -56,6 +56,7 @@ import {
   SHIELD_BONUS_HP,
   SHIELD_RESPAWN_MS,
   VOID_FALL_Y,
+  VOID_OUT_OF_BOUNDS_XZ,
   VOID_RESPAWN_TIME_S,
   WORLD_SLASH_DROP_RESPAWN_MS,
   WORLD_SLASH_RESPAWN_MS,
@@ -115,7 +116,7 @@ export const KILL_KIND_CORE = 200;
 export const KILL_KIND_VOID = 255;
 
 const SYNC_ACCEPT_RADIUS = 8;
-const SYNC_TIMEOUT_MS = 1500;
+const SYNC_TIMEOUT_MS = 2500;
 const JOIN_TIMEOUT_MS = 10000;
 const HEARTBEAT_MS = 15000;
 const MAX_BUFFERED_BYTES = 256 * 1024;
@@ -129,7 +130,7 @@ const MOTION_FLAGS_MASK =
   FLAG_DASHING |
   FLAG_SLAMMING |
   FLAG_WS_CHARGING;
-const BOUND_XZ = ARENA_HALF_EXTENT + 12;
+const BOUND_XZ = ARENA_HALF_EXTENT + 26;
 const MAX_ATTACK_KIND = AttackKind.WorldSlash;
 
 // ---------------------------------------------------------------------------
@@ -213,6 +214,7 @@ class Actor implements SnapshotActorWrite, BotBody, BotTargetView {
   kills = 0;
   streak = 0;
   dead = false;
+  voidDeath = false;
   respawnAt = 0;
   lastAttackerId = 0;
   lastHitAt = -1e12;
@@ -744,7 +746,17 @@ export class PixelSlashServer {
         this.handlePing(conn, data, now);
         break;
       case MSG_RESPAWN:
-        if (actor.dead && now >= actor.respawnAt - COOLDOWN_JITTER_MS * 3) this.spawnActor(actor, now);
+        if (actor.dead && now >= actor.respawnAt - COOLDOWN_JITTER_MS * 3) {
+          this.spawnActor(actor, now, actor.voidDeath);
+        } else if (
+          !actor.dead &&
+          (actor.y < -6 ||
+            Math.abs(actor.x) > ARENA_HALF_EXTENT + 6 ||
+            Math.abs(actor.z) > ARENA_HALF_EXTENT + 6)
+        ) {
+          // Safety net: recover alive player stranded outside bounds or above the void
+          this.spawnActor(actor, now, true);
+        }
         break;
       default:
         break;
@@ -913,7 +925,13 @@ export class PixelSlashServer {
       actor.peakSpeedAt = now;
     }
 
-    if (actor.y < VOID_FALL_Y) this.killByVoid(actor, now);
+    if (
+      actor.y < VOID_FALL_Y ||
+      Math.abs(actor.x) > VOID_OUT_OF_BOUNDS_XZ ||
+      Math.abs(actor.z) > VOID_OUT_OF_BOUNDS_XZ
+    ) {
+      this.killByVoid(actor, now);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1159,10 +1177,11 @@ export class PixelSlashServer {
     if (killed) this.killActor(target, attacker, kind, now);
   }
 
-  private killActor(victim: Actor, killer: Actor | null, kind: number, now: number): void {
+  private killActor(victim: Actor, killer: Actor | null, kind: number, now: number, isVoid = false): void {
     if (victim.dead) return;
     const hadWorldSlash = victim.hasWorldSlash;
     victim.dead = true;
+    victim.voidDeath = isVoid;
     victim.hp = 0;
     victim.streak = 0;
     victim.hasWorldSlash = false;
@@ -1199,7 +1218,7 @@ export class PixelSlashServer {
     if (victim.dead) return;
     const credit =
       now - victim.lastHitAt <= VOID_CREDIT_MS ? this.actors.get(victim.lastAttackerId) ?? null : null;
-    this.killActor(victim, credit, credit ? victim.lastHitKind : KILL_KIND_VOID, now);
+    this.killActor(victim, credit, credit ? victim.lastHitKind : KILL_KIND_VOID, now, true);
   }
 
   // -------------------------------------------------------------------------
@@ -1464,10 +1483,11 @@ export class PixelSlashServer {
     return candidates[Math.floor(this.random() * candidates.length) % candidates.length];
   }
 
-  private pickSpawn(self: Actor): SpawnPoint {
-    let best = this.spawns[0];
+  private pickSpawn(self: Actor, preferCenter = false): SpawnPoint {
+    const pool = preferCenter ? CENTER_SPAWNS : this.spawns;
+    let best = pool[0];
     let bestScore = -Infinity;
-    for (const s of this.spawns) {
+    for (const s of pool) {
       let nearest = 1e6;
       for (const a of this.actorList) {
         if (a === self || a.dead) continue;
@@ -1483,8 +1503,8 @@ export class PixelSlashServer {
     return best;
   }
 
-  private spawnActor(a: Actor, now: number): void {
-    const s = this.pickSpawn(a);
+  private spawnActor(a: Actor, now: number, preferCenter = false): void {
+    const s = this.pickSpawn(a, preferCenter || a.voidDeath);
     a.x = s.x;
     a.y = s.y;
     a.z = s.z;
@@ -1493,6 +1513,7 @@ export class PixelSlashServer {
     a.pitch = 0;
     a.hp = MAX_HP;
     a.dead = false;
+    a.voidDeath = false;
     a.hasWorldSlash = false;
     a.motionFlags = 0;
     a.lastAttackerId = 0;
@@ -1560,7 +1581,7 @@ export class PixelSlashServer {
     // Respawns (bots and humans who didn't send MSG_RESPAWN)
     for (let i = 0; i < list.length; i++) {
       const a = list[i];
-      if (a.dead && now >= a.respawnAt) this.spawnActor(a, now);
+      if (a.dead && now >= a.respawnAt) this.spawnActor(a, now, a.voidDeath);
     }
 
     // Bots only think while someone is watching.
@@ -1568,7 +1589,15 @@ export class PixelSlashServer {
       this.bots.update(dtMs / 1000, now, list, this.blockBroken);
       for (let i = 0; i < list.length; i++) {
         const a = list[i];
-        if (a.isBot && !a.dead && a.y < VOID_FALL_Y) this.killByVoid(a, now);
+        if (
+          a.isBot &&
+          !a.dead &&
+          (a.y < VOID_FALL_Y ||
+            Math.abs(a.x) > VOID_OUT_OF_BOUNDS_XZ ||
+            Math.abs(a.z) > VOID_OUT_OF_BOUNDS_XZ)
+        ) {
+          this.killByVoid(a, now);
+        }
       }
     }
 

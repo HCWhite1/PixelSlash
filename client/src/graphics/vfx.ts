@@ -1,7 +1,15 @@
 import * as THREE from 'three';
 import { ARENA_HALF_EXTENT, AttackKind, CORE_EXPLOSION_RADIUS } from '../../../shared/constants.js';
 import type { AttackVfxPayload } from '../types.js';
-import { getShockRingTexture, getSlashTexture } from './pixelTextures.js';
+import {
+  getFlameSlashTexture,
+  getKatanaSlashTexture,
+  getLaserSlashTexture,
+  getLightningSlashTexture,
+  getMatrixSlashTexture,
+  getShockRingTexture,
+  getSlashTexture,
+} from './pixelTextures.js';
 
 /**
  * Pooled combat / movement VFX. Everything is pre-allocated up front:
@@ -14,6 +22,28 @@ const SHOCK_POOL = 8;
 const VOXEL_POOL = 1024;
 const VOXEL_GRAVITY = 26;
 const FLAME_POOL = 512;
+/** 3D pixel lightning / laser beam / iaijutsu cut-line / matrix-rail boxes (additive, instanced) */
+const BOLT_POOL = 512;
+/** small-cube pixel fissure cubes stamped into struck surfaces */
+const FISSURE_POOL = 1024;
+const FISSURE_COOL = 11; // seconds for a hot fissure core to cool into dark char
+const FISSURE_SINK = 2.4; // seconds spent sinking into the surface after cooling
+
+/** CursorStyleId palettes (0 Classic uses the attacker's own colour) */
+const STYLE_PRIMARY: readonly number[] = [0xffffff, 0x00ffd5, 0xff7a1a, 0xff2a85, 0x38e8ff, 0xff2a55];
+const STYLE_SECONDARY: readonly number[] = [0xffffff, 0xeafffb, 0xfff1b0, 0x00f5ff, 0xffffff, 0xffffff];
+/** near-white tint for styled slash textures (the textures carry their own palette) */
+const STYLE_ARC_TINT: readonly number[] = [0xffffff, 0xe6fffa, 0xffffff, 0xffffff, 0xffffff, 0xffffff];
+/** hot fissure core colour per style (linear-ish rgb, >1 = glows) */
+const FISSURE_HOT: readonly (readonly [number, number, number])[] = [
+  [1.9, 0.78, 0.14], // classic amber-gold
+  [0.3, 2.0, 1.45], // robot digital mint-cyan
+  [2.0, 0.95, 0.18], // flame amber-gold
+  [2.0, 0.22, 1.55], // laser neon magenta (alternates cyan)
+  [0.55, 1.65, 2.0], // electric cyan-white
+  [2.0, 0.2, 0.42], // katana crimson-rose
+];
+const FISSURE_HOT_VOID: readonly [number, number, number] = [1.3, 0.3, 1.9];
 
 // ---- flame colour ramps (fresh -> dying) -------------------------------------------------------
 const FLAME_NORMAL = [1.0, 0.957, 0.659, 1.0, 0.482, 0.11, 1.0, 0.133, 0.267]; // #fff4a8 -> #ff7b1c -> #ff2244
@@ -139,6 +169,25 @@ function buildRiftLens(segs: number): THREE.BufferGeometry {
 
 const Z_AXIS = new THREE.Vector3(0, 0, 1);
 const X_AXIS = new THREE.Vector3(1, 0, 0);
+const Y_AXIS = new THREE.Vector3(0, 1, 0);
+
+/** shaded unit cube (per-face vertex colours) used by the surface fissure cubes */
+function buildShadedCube(): THREE.BufferGeometry {
+  const g = new THREE.BoxGeometry(1, 1, 1);
+  const n = g.getAttribute('normal');
+  const col = new Float32Array(n.count * 3);
+  for (let i = 0; i < n.count; i++) {
+    const nx = n.getX(i);
+    const ny = n.getY(i);
+    const nz = n.getZ(i);
+    const k = ny > 0.5 ? 1 : ny < -0.5 ? 0.45 : nx > 0.5 ? 0.76 : nx < -0.5 ? 0.62 : nz > 0.5 ? 0.88 : 0.55;
+    col[i * 3] = k;
+    col[i * 3 + 1] = k;
+    col[i * 3 + 2] = k;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return g;
+}
 const RIFT_POOL = 3;
 const RIFT_LENGTH = 155;
 
@@ -181,7 +230,13 @@ export class VfxSystem {
   private readonly wavePlasma = new Uint8Array(WAVE_POOL);
   private readonly waveVoid = new Uint8Array(WAVE_POOL);
   private readonly waveSpeed = new Float32Array(WAVE_POOL);
+  private readonly waveStyle = new Uint8Array(WAVE_POOL);
   private waveHead = 0;
+
+  // ---- signature slash textures per cursor style (0..5)
+  private readonly styleTex: THREE.CanvasTexture[];
+  private curTex: THREE.CanvasTexture;
+  private curStyle = 0;
 
   // ---- World Slash map-cleaving rifts (core razor + void tear + dark gash)
   private readonly riftGeo = buildRiftLens(28);
@@ -224,6 +279,8 @@ export class VfxSystem {
   private readonly vrx = new Float32Array(VOXEL_POOL);
   private readonly vry = new Float32Array(VOXEL_POOL);
   private readonly valive = new Uint8Array(VOXEL_POOL);
+  /** 1 = flat fluttering sakura petal (slow fall, sway, tumble, flat scale) */
+  private readonly vflat = new Uint8Array(VOXEL_POOL);
   private vHead = 0;
   private voxDirty = false;
   private voxColDirty = false;
@@ -246,6 +303,59 @@ export class VfxSystem {
   private flameTime = 0;
   private flameColDirty = false;
 
+  // ---- pooled 3D pixel lightning / beam / cut-line / matrix-rail boxes (additive InstancedMesh of voxelGeo)
+  private readonly bolts: THREE.InstancedMesh;
+  private readonly bpx = new Float32Array(BOLT_POOL);
+  private readonly bpy = new Float32Array(BOLT_POOL);
+  private readonly bpz = new Float32Array(BOLT_POOL);
+  private readonly bdx = new Float32Array(BOLT_POOL);
+  private readonly bdy = new Float32Array(BOLT_POOL);
+  private readonly bdz = new Float32Array(BOLT_POOL);
+  private readonly bq = new Float32Array(BOLT_POOL * 4);
+  /** base scale: thickness x, length y, thickness z */
+  private readonly bsx = new Float32Array(BOLT_POOL);
+  private readonly bsy = new Float32Array(BOLT_POOL);
+  private readonly bsz = new Float32Array(BOLT_POOL);
+  private readonly blife = new Float32Array(BOLT_POOL);
+  private readonly bmax = new Float32Array(BOLT_POOL);
+  /** 0 lightning, 1 beam, 2 cut-line, 3 matrix rail */
+  private readonly bkind = new Uint8Array(BOLT_POOL);
+  /** 0 aura (primary), 1 core (secondary), 2 elbow node (secondary) */
+  private readonly bpart = new Uint8Array(BOLT_POOL);
+  private readonly bc1 = new Float32Array(BOLT_POOL * 3);
+  private readonly bc2 = new Float32Array(BOLT_POOL * 3);
+  private readonly bseed = new Float32Array(BOLT_POOL);
+  private readonly balive = new Uint8Array(BOLT_POOL);
+  private boltHead = 0;
+  private boltsActive = 0;
+  private boltColDirty = false;
+  private boltMatDirty = false;
+  private readonly boltPts = new Float32Array(3 * 26);
+  private readonly bcA = new Float32Array(6);
+
+  // ---- pooled small-cube pixel fissures stamped into struck surfaces
+  private readonly fissures: THREE.InstancedMesh;
+  private readonly fissureGeo = buildShadedCube();
+  private readonly fsPos = new Float32Array(FISSURE_POOL * 3);
+  private readonly fsNrm = new Float32Array(FISSURE_POOL * 3);
+  private readonly fsQ = new Float32Array(FISSURE_POOL * 4);
+  private readonly fsScl = new Float32Array(FISSURE_POOL * 3);
+  private readonly fsHot = new Float32Array(FISSURE_POOL * 3);
+  private readonly fsAge = new Float32Array(FISSURE_POOL);
+  private readonly fsMax = new Float32Array(FISSURE_POOL);
+  private readonly fsSeed = new Float32Array(FISSURE_POOL);
+  /** 0 dark trench, 1 raised rubble, 2 hot core crack */
+  private readonly fsKind = new Uint8Array(FISSURE_POOL);
+  private readonly fsAlive = new Uint8Array(FISSURE_POOL);
+  private fsHead = 0;
+  private fsActive = 0;
+  private fsMatDirty = false;
+  private fsColDirty = false;
+
+  // scratch for orientation frames
+  private readonly fr = new Float32Array(6);
+  private readonly sa = new Float32Array(6);
+
   // scratch
   private readonly q = new THREE.Quaternion();
   private readonly q2 = new THREE.Quaternion();
@@ -261,6 +371,15 @@ export class VfxSystem {
     this.scene = scene;
     const slashTex = getSlashTexture();
     const ringTex = getShockRingTexture();
+    this.styleTex = [
+      slashTex,
+      getMatrixSlashTexture(),
+      getFlameSlashTexture(),
+      getLaserSlashTexture(),
+      getLightningSlashTexture(),
+      getKatanaSlashTexture(),
+    ];
+    this.curTex = slashTex;
 
     for (let i = 0; i < ARC_POOL; i++) {
       const mat = new THREE.MeshBasicMaterial({
@@ -399,6 +518,41 @@ export class VfxSystem {
     this.flames.instanceColor?.setUsage(THREE.DynamicDrawUsage);
     this.root.add(this.flames);
 
+    // pooled 3D pixel lightning / beams / cut-lines (additive boxes)
+    const bm = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      fog: false,
+    });
+    this.bolts = new THREE.InstancedMesh(this.voxelGeo, bm, BOLT_POOL);
+    this.bolts.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.bolts.frustumCulled = false;
+    this.bolts.renderOrder = 6;
+    this.col.setRGB(0, 0, 0);
+    for (let i = 0; i < BOLT_POOL; i++) {
+      this.bolts.setColorAt(i, this.col);
+      this.m4.compose(this.v1.set(0, -999, 0), this.q.identity(), this.zeroScale);
+      this.bolts.setMatrixAt(i, this.m4);
+    }
+    this.bolts.instanceColor?.setUsage(THREE.DynamicDrawUsage);
+    this.root.add(this.bolts);
+
+    // pooled small-cube pixel fissures (opaque shaded cubes, fogged like the arena)
+    const fsm = new THREE.MeshBasicMaterial({ color: 0xffffff, vertexColors: true, fog: true });
+    this.fissures = new THREE.InstancedMesh(this.fissureGeo, fsm, FISSURE_POOL);
+    this.fissures.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.fissures.frustumCulled = false;
+    this.col.setRGB(0, 0, 0);
+    for (let i = 0; i < FISSURE_POOL; i++) {
+      this.fissures.setColorAt(i, this.col);
+      this.m4.compose(this.v1.set(0, -999, 0), this.q.identity(), this.zeroScale);
+      this.fissures.setMatrixAt(i, this.m4);
+    }
+    this.fissures.instanceColor?.setUsage(THREE.DynamicDrawUsage);
+    this.root.add(this.fissures);
+
     scene.add(this.root);
   }
 
@@ -459,6 +613,7 @@ export class VfxSystem {
     this.arcLife[i] = life + delay;
     this.arcMax[i] = life;
     this.arcDelay[i] = delay;
+    this.arcMat[i].map = this.curTex;
     this.arcMat[i].color.copy(this.tint(colorHex, 0.4));
     this.arcMat[i].opacity = 0;
     mesh.visible = delay <= 0;
@@ -479,7 +634,8 @@ export class VfxSystem {
     scaleMul = 1,
     speed = 70,
     life = 0.45,
-    voidFlame = false
+    voidFlame = false,
+    tintHex = colorHex
   ): void {
     const i = this.waveHead;
     this.waveHead = (this.waveHead + 1) % WAVE_POOL;
@@ -506,7 +662,9 @@ export class VfxSystem {
     this.waveColor[i * 3] = this.col.r;
     this.waveColor[i * 3 + 1] = this.col.g;
     this.waveColor[i * 3 + 2] = this.col.b;
-    this.waveMat[i].color.copy(this.tint(colorHex, 0.35));
+    this.waveStyle[i] = this.curStyle;
+    this.waveMat[i].map = this.curTex;
+    this.waveMat[i].color.copy(this.tint(tintHex, 0.35));
     this.waveMat[i].opacity = 1;
     mesh.scale.setScalar(this.waveScale[i]);
     mesh.position.set(this.wavePos[i * 3], this.wavePos[i * 3 + 1], this.wavePos[i * 3 + 2]);
@@ -597,10 +755,12 @@ export class VfxSystem {
     scale: number,
     r: number,
     g: number,
-    b: number
+    b: number,
+    flat = 0
   ): void {
     const i = this.vHead;
     this.vHead = (this.vHead + 1) % VOXEL_POOL;
+    this.vflat[i] = flat;
     this.vpx[i] = x;
     this.vpy[i] = y;
     this.vpz[i] = z;

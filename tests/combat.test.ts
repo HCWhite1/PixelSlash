@@ -238,4 +238,51 @@ describe('combat: destructible hits', () => {
     );
     expect(worldHits.length).toBeGreaterThanOrEqual(15);
   });
+
+  it('Slash1 and Slash2 carve opposite localized diagonal slices along a voxel wall', () => {
+    const o = { x: -17.5, y: 2.1, z: -19.6 };
+    const dir = { x: -1, y: 0, z: 0 };
+    const m = mask();
+
+    const hits1 = evaluateDestructibleHits(AttackKind.Slash1, o, dir, 0, 0, arena, m);
+    const hits2 = evaluateDestructibleHits(AttackKind.Slash2, o, dir, 0, 0, arena, m);
+
+    const findBlock = (x: number, y: number, z: number) =>
+      arena.destructibles.find(
+        (d) => Math.abs(d.x - x) < 0.2 && Math.abs(d.y - y) < 0.2 && Math.abs(d.z - z) < 0.2
+      )!;
+
+    const centerBlock = findBlock(-20.8, 2.1, -19.6);
+    const topCenterOffPlane = findBlock(-20.8, 4.9, -19.6);
+    const diag1 = findBlock(-20.8, 0.7, -21.0);
+    const diag1Top = findBlock(-20.8, 4.9, -16.8);
+    const diag2 = findBlock(-20.8, 0.7, -18.2);
+    const diag2Top = findBlock(-20.8, 4.9, -22.4);
+
+    expect(hits1).toContain(centerBlock.id);
+    expect(hits2).toContain(centerBlock.id);
+    expect(hits1).not.toContain(topCenterOffPlane.id);
+    expect(hits2).not.toContain(topCenterOffPlane.id);
+    expect(hits1).toContain(diag1.id);
+    expect(hits1).toContain(diag1Top.id);
+    expect(hits1).not.toContain(diag2.id);
+    expect(hits1).not.toContain(diag2Top.id);
+    expect(hits2).toContain(diag2.id);
+    expect(hits2).toContain(diag2Top.id);
+    expect(hits2).not.toContain(diag1.id);
+    expect(hits2).not.toContain(diag1Top.id);
+  });
+
+  it('uncharged FlashWave carves a narrow surgical slot compared to a fully charged wave', () => {
+    const o = { x: -12.0, y: 2.1, z: -19.6 };
+    const dir = { x: -1, y: 0, z: 0 };
+    const m = mask();
+
+    const tapHits = evaluateDestructibleHits(AttackKind.FlashWave, o, dir, 0, 0, arena, m);
+    const fullHits = evaluateDestructibleHits(AttackKind.FlashWave, o, dir, 1, 0, arena, m);
+
+    expect(tapHits.length).toBeGreaterThanOrEqual(1);
+    expect(tapHits.length).toBeLessThanOrEqual(6);
+    expect(fullHits.length).toBeGreaterThan(tapHits.length * 2);
+  });
 });

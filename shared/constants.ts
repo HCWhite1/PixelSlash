@@ -93,6 +93,7 @@ export function getKillstreakTier(streak: number): KillstreakTier {
 }
 
 export const ARENA_HALF_EXTENT = 58;
+export const VOID_OUT_OF_BOUNDS_XZ = ARENA_HALF_EXTENT + 20;
 export const MAX_NAME_LENGTH = 16;
 
 export const enum AttackKind {
@@ -129,12 +130,12 @@ export interface CursorCosmetic {
 }
 
 export const CURSOR_COSMETICS: readonly CursorCosmetic[] = [
-  { id: CursorStyleId.Classic, name: 'PIXEL CLASSIC', desc: 'Original glowing cyber arrow', cost: 0, badgeColor: '#f8fafc' },
-  { id: CursorStyleId.Robot, name: 'MECHA ROBOT', desc: 'Armored visor & twin thruster vents', cost: 3, badgeColor: '#38bdf8' },
-  { id: CursorStyleId.Flame, name: 'INFERNO BLADE', desc: 'Jagged ember edge & eternal flame aura', cost: 5, badgeColor: '#ff6b00' },
-  { id: CursorStyleId.Laser, name: 'HYPER LASER', desc: 'Prism emitter tip & focused beam core', cost: 8, badgeColor: '#ff2a85' },
-  { id: CursorStyleId.Electric, name: 'VOLT STORM', desc: 'Tesla prongs & crackling arc rings', cost: 10, badgeColor: '#facc15' },
-  { id: CursorStyleId.Katana, name: 'CYBER KATANA', desc: 'Razor pixel-blade & neon tsuba guard', cost: 15, badgeColor: '#a855f7' },
+  { id: CursorStyleId.Classic, name: 'PIXEL CLASSIC', desc: 'Original cyber cursor-blade + neon slash arcs', cost: 0, badgeColor: '#f8fafc' },
+  { id: CursorStyleId.Robot, name: 'MECHA OVERLORD', desc: 'Articulated mech drone + holo matrix rail-grid VFX', cost: 3, badgeColor: '#38bdf8' },
+  { id: CursorStyleId.Flame, name: 'SOLAR INFERNO', desc: 'Molten obsidian flame-blade + firestorm & magma VFX', cost: 5, badgeColor: '#ff6b00' },
+  { id: CursorStyleId.Laser, name: 'PRISM HYPER-LASER', desc: 'Spinning crystal emitter + razor pixel laser beams', cost: 8, badgeColor: '#ff2a85' },
+  { id: CursorStyleId.Electric, name: 'THUNDER VOLT', desc: '3D pixel thunderbolt + jagged forked lightning VFX', cost: 10, badgeColor: '#38e8ff' },
+  { id: CursorStyleId.Katana, name: 'RONIN KATANA', desc: 'Curved cyber-katana + anime iaijutsu cuts & sakura', cost: 15, badgeColor: '#ff2a85' },
 ];
 
 export const FLAG_GROUNDED = 1 << 0;

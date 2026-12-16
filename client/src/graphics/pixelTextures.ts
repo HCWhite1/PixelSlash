@@ -616,6 +616,271 @@ export function getSlashTexture(): THREE.CanvasTexture {
   );
 }
 
+// ---- signature cursor-style slash crescents (64x32, same uv layout as getSlashTexture) ----------------
+
+/** Plot one crescent pixel: hex colour + alpha, clipped to the canvas. */
+function cpx(ctx: CanvasRenderingContext2D, x: number, y: number, hex: number, alpha: number): void {
+  if (alpha <= 0.02) return;
+  ctx.globalAlpha = alpha > 1 ? 1 : alpha;
+  ctx.fillStyle = css(hex);
+  ctx.fillRect(x, y, 1, 1);
+}
+
+/** 64x32 digital matrix crescent: stepped binary grid cells, cyan / mint scanline rim. */
+export function getMatrixSlashTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    32,
+    (ctx, w, h) => {
+      ctx.clearRect(0, 0, w, h);
+      const rnd = mulberry32(1337);
+      const cells = new Uint8Array(16 * 8);
+      for (let i = 0; i < cells.length; i++) cells[i] = rnd() < 0.62 ? 1 : 0;
+      for (let y = 0; y < h; y++) {
+        const v = 1 - y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const tip = Math.pow(Math.sin(Math.PI * u), 0.55);
+          const reach = v * tip;
+          if (reach < 0.12) continue;
+          const cell = cells[((y >> 2) % 8) * 16 + (x >> 2)];
+          const scan = (y & 1) === 0;
+          if (v > 0.9) {
+            cpx(ctx, x, y, 0xeafffb, 1); // razor mint-white rim
+          } else if (v > 0.8) {
+            cpx(ctx, x, y, scan ? 0x5dffd0 : 0x00e5ff, 0.95);
+          } else if (reach > 0.28 && cell === 1) {
+            const edgeCell = ((x >> 2) + (y >> 2)) % 3 === 0;
+            cpx(ctx, x, y, edgeCell ? 0x9dfff0 : scan ? 0x00e5ff : 0x0a9fb0, scan ? 0.8 : 0.5);
+          } else if (reach > 0.2 && (x & 3) === 0 && (y & 3) === 0) {
+            cpx(ctx, x, y, 0x5dffd0, 0.7); // lone data bit
+          }
+        }
+      }
+      // sparse flying data bits beyond the rim
+      for (let i = 0; i < 10; i++) {
+        const x = 6 + Math.floor(rnd() * 52);
+        const y = Math.floor(rnd() * 5);
+        cpx(ctx, x, y, 0xeafffb, 0.9);
+      }
+      ctx.globalAlpha = 1;
+    },
+    false,
+    'slash:matrix'
+  );
+}
+
+/** 64x32 licking fire-tongue crescent: white-hot core -> gold -> molten orange -> ember tips. */
+export function getFlameSlashTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    32,
+    (ctx, w, h) => {
+      ctx.clearRect(0, 0, w, h);
+      const rnd = mulberry32(4242);
+      // per-column tongue reach (jagged, with tall flickers)
+      const reachCol = new Float32Array(w);
+      let tongue = 0.8;
+      for (let x = 0; x < w; x++) {
+        if (x % 3 === 0) tongue = 0.62 + rnd() * 0.38;
+        reachCol[x] = tongue * (0.85 + 0.15 * Math.sin(x * 0.9));
+      }
+      for (let y = 0; y < h; y++) {
+        const v = 1 - y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const tip = Math.pow(Math.sin(Math.PI * u), 0.6);
+          const top = reachCol[x] * tip; // how far the tongue licks outward
+          if (v > top + 0.02 || top < 0.1) continue;
+          const body = top > 0.01 ? v / top : 0; // 0 base .. 1 tongue tip
+          let hex: number;
+          let a: number;
+          if (body > 0.93) {
+            hex = 0x7a1408; // ember tip
+            a = 0.75;
+          } else if (body > 0.74) {
+            hex = 0xff4d00; // molten orange
+            a = 0.92;
+          } else if (body > 0.5) {
+            hex = 0xffa51f; // gold-orange
+            a = 1;
+          } else if (body > 0.28) {
+            hex = 0xffe27a; // gold
+            a = 1;
+          } else {
+            hex = 0xfff6d6; // white-hot
+            a = 0.85;
+          }
+          // dithered fade toward the inner edge
+          const fadeIn = Math.min(1, v * 3.2);
+          if (fadeIn < bayer(x, y)) continue;
+          cpx(ctx, x, y, hex, a);
+        }
+      }
+      // stray embers above the tongues
+      for (let i = 0; i < 14; i++) {
+        const x = 5 + Math.floor(rnd() * 54);
+        const u = x / (w - 1);
+        if (Math.sin(Math.PI * u) < 0.35) continue;
+        cpx(ctx, x, Math.floor(rnd() * 4), rnd() < 0.5 ? 0xffb347 : 0xff6a1a, 0.85);
+      }
+      ctx.globalAlpha = 1;
+    },
+    false,
+    'slash:flame'
+  );
+}
+
+/** 64x32 razor laser crescent: hard linear white core, prismatic magenta/cyan aura band. */
+export function getLaserSlashTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    32,
+    (ctx, w, h) => {
+      ctx.clearRect(0, 0, w, h);
+      for (let y = 0; y < h; y++) {
+        const v = 1 - y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const tip = Math.pow(Math.sin(Math.PI * u), 0.4);
+          const reach = v * tip;
+          if (reach < 0.2) continue;
+          // prism hue slides magenta <-> cyan along the arc
+          const hueK = 0.5 + 0.5 * Math.sin(u * Math.PI * 3);
+          const aura = hueK > 0.5 ? 0x00f5ff : 0xff2a85;
+          const auraSoft = hueK > 0.5 ? 0x1fa6c4 : 0xa81858;
+          if (v > 0.93) {
+            cpx(ctx, x, y, 0xffffff, 1); // razor core
+          } else if (v > 0.87) {
+            cpx(ctx, x, y, 0xe8fcff, 0.95);
+          } else if (v > 0.66) {
+            const d = bayer(x, y);
+            cpx(ctx, x, y, aura, d < 0.82 ? 0.9 : 0.55); // glowing prismatic band
+          } else if (v > 0.45) {
+            if (bayer(x, y) < (v - 0.45) / 0.21) cpx(ctx, x, y, auraSoft, 0.55);
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+    },
+    false,
+    'slash:laser'
+  );
+}
+
+/** 64x32 jagged forked electric arc: stepped zigzag path, white core, cyan aura, bright nodes. */
+export function getLightningSlashTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    32,
+    (ctx, w, h) => {
+      ctx.clearRect(0, 0, w, h);
+      const rnd = mulberry32(7777);
+      // zigzag spine v(x): stepped every 4px
+      const spine = new Int16Array(w);
+      let yy = 7;
+      const nodes: number[] = [];
+      for (let x = 0; x < w; x++) {
+        if (x % 4 === 0) {
+          const taper = Math.sin(Math.PI * (x / (w - 1)));
+          const target = 6 + (1 - taper) * 12 + (rnd() < 0.5 ? -1 : 1) * (2 + rnd() * 4) * (0.4 + taper);
+          yy = Math.max(2, Math.min(h - 6, Math.round(target)));
+          nodes.push(x);
+        }
+        spine[x] = yy;
+      }
+      const dot = (x: number, y: number, hex: number, a: number): void => {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        cpx(ctx, x, y, hex, a);
+      };
+      // aura then core so the core wins
+      for (let x = 0; x < w; x++) {
+        const y = spine[x];
+        for (let k = -3; k <= 3; k++) dot(x, y + k, Math.abs(k) >= 3 ? 0x1c6fa8 : 0x2fd3ff, Math.abs(k) >= 3 ? 0.45 : 0.75);
+      }
+      // vertical risers where the path steps
+      for (let x = 4; x < w; x += 4) {
+        const a = spine[x - 1];
+        const b = spine[x];
+        const lo = Math.min(a, b);
+        const hi = Math.max(a, b);
+        for (let y = lo; y <= hi; y++) {
+          dot(x - 1, y, 0x8ff0ff, 0.95);
+          dot(x, y, 0xffffff, 1);
+        }
+      }
+      for (let x = 0; x < w; x++) {
+        dot(x, spine[x], 0xffffff, 1);
+        dot(x, spine[x] - 1, 0xd6f8ff, 0.85);
+      }
+      // forks: short zigzag branches off the elbows toward the outer edge
+      for (let i = 1; i < nodes.length - 1; i++) {
+        if (rnd() < 0.5) continue;
+        let x = nodes[i];
+        let y = spine[x];
+        const len = 5 + Math.floor(rnd() * 8);
+        for (let s = 0; s < len; s++) {
+          x += 1 + (s & 1);
+          y -= s % 3 === 0 ? 2 : 1;
+          dot(x, y, 0xffffff, 0.95);
+          dot(x, y + 1, 0x5ee6ff, 0.7);
+        }
+      }
+      // bright elbow nodes
+      for (let i = 0; i < nodes.length; i++) {
+        const x = nodes[i];
+        const y = spine[x];
+        dot(x - 1, y - 1, 0xffffff, 1);
+        dot(x + 1, y - 1, 0xffffff, 1);
+        dot(x - 1, y + 1, 0xb8f4ff, 1);
+        dot(x + 1, y + 1, 0xb8f4ff, 1);
+      }
+      ctx.globalAlpha = 1;
+    },
+    false,
+    'slash:lightning'
+  );
+}
+
+/** 64x32 sleek iaijutsu crescent: ink / steel body, crisp white razor rim, crimson bloom outside. */
+export function getKatanaSlashTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    32,
+    (ctx, w, h) => {
+      ctx.clearRect(0, 0, w, h);
+      for (let y = 0; y < h; y++) {
+        const v = 1 - y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const tip = Math.pow(Math.sin(Math.PI * u), 0.5);
+          // sweep: the rim line itself is curved & very sharp, thinner than the other crescents
+          const rimV = 0.74 + 0.1 * Math.sin(Math.PI * u);
+          const d = v - rimV;
+          if (d > 0) {
+            // crimson bloom outside the rim, quickly dithered away
+            const k = 1 - d / 0.26;
+            if (k > 0 && k * tip > bayer(x, y) * 0.9) cpx(ctx, x, y, d < 0.07 ? 0xff5a7e : 0xd1103c, 0.5 + 0.5 * k);
+            continue;
+          }
+          if (d > -0.045) {
+            cpx(ctx, x, y, 0xffffff, 1); // razor white rim
+          } else if (d > -0.12) {
+            cpx(ctx, x, y, 0xeef2fa, 0.95); // mirror silver
+          } else if (d > -0.3) {
+            if (tip * 1.2 > bayer(x, y) + 0.12) cpx(ctx, x, y, 0x9aa7c2, 0.7); // steel
+          } else if (d > -0.5) {
+            if (bayer(x, y) < 0.5 * tip) cpx(ctx, x, y, 0x3a2a63, 0.55); // dark ink streaks
+          }
+        }
+      }
+      ctx.globalAlpha = 1;
+    },
+    false,
+    'slash:katana'
+  );
+}
+
 // ---- surface decals (slash scars / scorch craters) ------------------------------------------------
 
 /** heat class -> [css colour, alpha]. 0 = empty. Higher class = hotter and wins on overlap. */

@@ -50,6 +50,7 @@ export interface AttackVfxPayload {
   charge: number;
   colorHex: number;
   isLocal: boolean;
+  cursorStyle?: number;
 }
 
 export interface LeaderboardEntry {

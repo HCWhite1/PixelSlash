@@ -16,6 +16,7 @@ import {
   SLAM_VY,
   UPPERCUT_VY,
   VOID_FALL_Y,
+  VOID_OUT_OF_BOUNDS_XZ,
   WALLKICK_UP,
   WALLRUN_GRAVITY_SCALE,
 } from '../shared/constants.js';
@@ -390,5 +391,15 @@ describe('physics: arena interactions', () => {
     const e3 = stepPlayerPhysics(s3, input(), DT);
     expect(e3.airOrbTriggered).toBe('boost');
     expect(s3.vel.y).toBeCloseTo(19.5, 2);
+  });
+
+  it('triggers fellInVoid immediately when far out of horizontal bounds while keeping outer catwalks safe', () => {
+    const oob = createInitialMotionState(VOID_OUT_OF_BOUNDS_XZ + 2, 5, 0, 0);
+    const eOob = stepPlayerPhysics(oob, input(), DT);
+    expect(eOob.fellInVoid).toBe(true);
+
+    const catwalk = createInitialMotionState(60, -2.2, 0, 0);
+    const eCatwalk = stepPlayerPhysics(catwalk, input(), DT);
+    expect(eCatwalk.fellInVoid).toBe(false);
   });
 });

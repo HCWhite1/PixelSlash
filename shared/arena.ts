@@ -65,6 +65,13 @@ export interface SpawnPoint {
   readonly yaw: number;
 }
 
+export const CENTER_SPAWNS: readonly SpawnPoint[] = [
+  { x: 0, y: 1.7, z: 6.5, yaw: 0 },
+  { x: 0, y: 1.7, z: -6.5, yaw: Math.PI },
+  { x: 6.5, y: 1.7, z: 0, yaw: Math.PI / 2 },
+  { x: -6.5, y: 1.7, z: 0, yaw: -Math.PI / 2 },
+];
+
 export interface PickupSpawn {
   readonly id: number;
   readonly x: number;
@@ -469,35 +476,36 @@ function buildArenaData(): ArenaData {
     addDestructible(bx, by, bz, isCore ? 0.85 : 0.7, isCore ? 0.85 : 0.7, isCore ? 0.85 : 0.7, kind);
   }
 
-  // B. Destructible Sky-Bridges connecting Corner Towers to Mid-Ring Overlook Decks (y = 6.25, clear of ramps!)
-  // Along Z = ±31.5 between x = -28..-8 and x = 8..28
+  // B. Destructible Sky-Bridges connecting Corner Towers to Mid-Ring Overlook Decks (1.4m carvable voxel tiles, y = 6.25, clear of ramps!)
+  // Along Z = ±31.5 between x = -27.9..-8.3 and x = 8.3..27.9
   for (const sz of [-31.5, 31.5]) {
-    for (let x = -26; x <= -10; x += 4) {
-      addDestructible(x, 6.25, sz, 1.9, 0.35, 2.0, 'bridge');
-    }
-    for (let x = 10; x <= 26; x += 4) {
-      addDestructible(x, 6.25, sz, 1.9, 0.35, 2.0, 'bridge');
-    }
+    addVoxelVolume(-27.9, 5.9, sz - 2.1, -8.3, 6.6, sz + 2.1, 1.4, 'bridge');
+    addVoxelVolume(8.3, 5.9, sz - 2.1, 27.9, 6.6, sz + 2.1, 1.4, 'bridge');
     // Explosive core in the middle of bridge flanks!
     addDestructible(-18, 7.4, sz, 0.8, 0.8, 0.8, 'core');
     addDestructible(18, 7.4, sz, 0.8, 0.8, 0.8, 'core');
   }
-  // Along X = ±31.5 between z = -28..-8 and z = 8..28
+  // Along X = ±31.5 between z = -27.9..-8.3 and z = 8.3..27.9
   for (const sx of [-31.5, 31.5]) {
-    for (let z = -26; z <= -10; z += 4) {
-      addDestructible(sx, 6.25, z, 2.0, 0.35, 1.9, 'bridge');
-    }
-    for (let z = 10; z <= 26; z += 4) {
-      addDestructible(sx, 6.25, z, 2.0, 0.35, 1.9, 'bridge');
-    }
+    addVoxelVolume(sx - 2.1, 5.9, -27.9, sx + 2.1, 6.6, -8.3, 1.4, 'bridge');
+    addVoxelVolume(sx - 2.1, 5.9, 8.3, sx + 2.1, 6.6, 27.9, 1.4, 'bridge');
     addDestructible(sx, 7.4, -18, 0.8, 0.8, 0.8, 'core');
     addDestructible(sx, 7.4, 18, 0.8, 0.8, 0.8, 'core');
   }
 
-  // C. High-altitude Sky-Bridge Cross over Central Halo (y = 12.1)
+  // C. High-altitude Sky-Bridge Cross over Central Halo (1.3m carvable voxel tiles, y = 12.1)
   for (const sign of [-1, 1]) {
     for (let k = 8; k <= 28; k += 4) {
-      addDestructible(sign * k, 12.1, sign * k, 1.8, 0.35, 1.8, 'bridge');
+      addVoxelVolume(
+        sign * k - 1.95,
+        11.75,
+        sign * k - 1.95,
+        sign * k + 1.95,
+        12.45,
+        sign * k + 1.95,
+        1.4,
+        'bridge'
+      );
     }
   }
 

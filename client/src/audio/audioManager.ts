@@ -1,5 +1,5 @@
 import type { AirOrbKind } from '../../../shared/arena.js';
-import { AttackKind, PickupKind } from '../../../shared/constants.js';
+import { AttackKind, CursorStyleId, PickupKind } from '../../../shared/constants.js';
 import type { GameSettings } from '../types.js';
 
 interface WorldSlashChargeNodes {
@@ -59,7 +59,7 @@ export class AudioManager {
     }
   }
 
-  public playSlash(comboStep: number): void {
+  public playSlash(comboStep: number, cursorStyle = 0): void {
     const ctx = this.readySfx();
     if (!ctx || !this.sfxMaster) return;
 
@@ -99,9 +99,11 @@ export class AudioManager {
       // Extra crisp pixel harmonic accent on Slash3 finisher
       this.playTone('square', 780, 260, 0.11, 0.11, 0.01);
     }
+
+    this.playStyleAccent(cursorStyle, step === 2 ? 0.85 : 0.5, false);
   }
 
-  public playFlashWave(charge: number): void {
+  public playFlashWave(charge: number, cursorStyle = 0): void {
     const ctx = this.readySfx();
     if (!ctx || !this.sfxMaster) return;
 
@@ -138,14 +140,16 @@ export class AudioManager {
     }
 
     this.playNoiseBurst(dur * 0.85, 2800, 480, 0.18 + c * 0.14, 'bandpass', 1.4);
+    this.playStyleAccent(cursorStyle, 0.55 + c * 0.45, true);
   }
 
-  public playUppercut(): void {
+  public playUppercut(cursorStyle = 0): void {
     const ctx = this.readySfx();
     if (!ctx) return;
     this.playTone('sawtooth', 210, 960, 0.22, 0.19, 0);
     this.playTone('triangle', 320, 1280, 0.18, 0.15, 0.03);
     this.playNoiseBurst(0.18, 800, 3200, 0.18, 'bandpass', 1.6);
+    this.playStyleAccent(cursorStyle, 0.75, false);
   }
 
   public playSlamDive(): void {
@@ -155,7 +159,7 @@ export class AudioManager {
     this.playNoiseBurst(0.24, 2000, 320, 0.18, 'bandpass', 1.2);
   }
 
-  public playSlamImpact(intensity: number): void {
+  public playSlamImpact(intensity: number, cursorStyle = 0): void {
     const ctx = this.readySfx();
     if (!ctx) return;
     const p = Math.max(0.25, Math.min(1, intensity));
@@ -163,6 +167,58 @@ export class AudioManager {
     this.playTone('sine', 125 + p * 40, 32, 0.34 + p * 0.15, 0.38 * p, 0);
     this.playTone('square', 190, 48, 0.18 + p * 0.08, 0.18 * p, 0);
     this.playNoiseBurst(0.28 + p * 0.14, 1500, 180, 0.32 * p, 'lowpass', 1.0);
+    this.playStyleAccent(cursorStyle, p, true);
+  }
+
+  private playStyleAccent(cursorStyle: number, intensity: number, heavy: boolean): void {
+    const amp = Math.max(0.35, Math.min(1.0, intensity));
+    switch (cursorStyle) {
+      case CursorStyleId.Robot: {
+        // Digital quantized square-wave rail pulse + cyber servo chirp
+        this.playTone('square', 920, 1480, 0.055, 0.09 * amp, 0);
+        this.playTone('square', 640, 310, 0.075, 0.09 * amp, 0.032);
+        if (heavy) {
+          this.playTone('sawtooth', 1280, 420, 0.11, 0.08 * amp, 0.05);
+        }
+        break;
+      }
+      case CursorStyleId.Flame: {
+        // Deeper roaring flame whoosh + warm ember crackle
+        this.playNoiseBurst(0.18 + (heavy ? 0.12 : 0), 950, 260, 0.18 * amp, 'bandpass', 1.1);
+        this.playTone('sawtooth', 195, 82, 0.16, 0.11 * amp, 0);
+        if (heavy) {
+          this.playNoiseBurst(0.24, 1800, 360, 0.14 * amp, 'lowpass', 1.3);
+        }
+        break;
+      }
+      case CursorStyleId.Laser: {
+        // Piercing high-Q laser harmonic beam sweep
+        this.playTone('sawtooth', 1900, 420, heavy ? 0.22 : 0.14, 0.13 * amp, 0);
+        this.playTone('sine', 2450, 880, heavy ? 0.18 : 0.11, 0.09 * amp, 0.01);
+        this.playNoiseBurst(0.11, 4800, 1400, 0.08 * amp, 'bandpass', 3.4);
+        break;
+      }
+      case CursorStyleId.Electric: {
+        // Snappy crackling high-frequency electric arc zaps + optional thunder snap
+        this.playTone('square', 2600, 1400, 0.04, 0.12 * amp, 0);
+        this.playTone('sawtooth', 1400, 2900, 0.045, 0.11 * amp, 0.024);
+        this.playTone('square', 2200, 760, 0.05, 0.09 * amp, 0.052);
+        this.playNoiseBurst(0.09, 5200, 1800, 0.15 * amp, 'highpass', 2.2);
+        if (heavy) {
+          this.playTone('sine', 165, 34, 0.26, 0.24 * amp, 0.01);
+        }
+        break;
+      }
+      case CursorStyleId.Katana: {
+        // Crystalline metallic SHING! blade ring
+        this.playTone('triangle', 2400, 2180, heavy ? 0.24 : 0.17, 0.13 * amp, 0);
+        this.playTone('triangle', 3620, 3380, heavy ? 0.2 : 0.14, 0.09 * amp, 0.006);
+        this.playNoiseBurst(0.08, 5600, 2400, 0.1 * amp, 'highpass', 1.8);
+        break;
+      }
+      default:
+        break;
+    }
   }
 
   public playDash(): void {

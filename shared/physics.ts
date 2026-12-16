@@ -33,6 +33,7 @@ import {
   SLIDE_SLOPE_ACCEL,
   UPPERCUT_VY,
   VOID_FALL_Y,
+  VOID_OUT_OF_BOUNDS_XZ,
   WALLKICK_FWD_MULT,
   WALLKICK_OUT,
   WALLKICK_UP,
@@ -605,8 +606,12 @@ export function stepPlayerPhysics(
     }
   }
 
-  // Void fall check
-  if (state.pos.y < VOID_FALL_Y) {
+  // Void fall & out-of-bounds check
+  if (
+    state.pos.y < VOID_FALL_Y ||
+    Math.abs(state.pos.x) > VOID_OUT_OF_BOUNDS_XZ ||
+    Math.abs(state.pos.z) > VOID_OUT_OF_BOUNDS_XZ
+  ) {
     events.fellInVoid = true;
   }
 

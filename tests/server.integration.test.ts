@@ -25,6 +25,7 @@ import {
   RESPAWN_TIME_S,
   SHIELD_BONUS_HP,
   SHIELD_RESPAWN_MS,
+  VOID_OUT_OF_BOUNDS_XZ,
   VOID_RESPAWN_TIME_S,
 } from '../shared/constants.js';
 import {
@@ -1053,6 +1054,37 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     expect(sim.server.getActor(attacker.id)?.hasWorldSlash).toBe(false);
     expect(attacker.sink.of(MSG_KILL, decodeKill).some((k) => k.attackKind === AttackKind.WorldSlash)).toBe(true);
     expect(shielded.sink.of(MSG_ATTACK_FX, decodeAttackFx).some((fx) => fx.kind === AttackKind.WorldSlash)).toBe(true);
+  });
+
+  it('kills players going far out-of-bounds and respawns them safely at arena center without death looping', () => {
+    const sim = makeSim();
+    const runner = sim.join('VoidRunner');
+    const viewer = sim.join('Watcher');
+
+    // Fly legally outward beyond horizontal bounds
+    sim.server.teleportActor(runner.id, 72, 4, 0);
+    sendState(runner.conn, 72, 4, 0);
+    sim.advance(200);
+    sendState(runner.conn, VOID_OUT_OF_BOUNDS_XZ + 8, 4, 0, 30, 0, 0);
+
+    const deadActor = sim.server.getActor(runner.id)!;
+    expect(deadActor.dead).toBe(true);
+    const voidKills = viewer.sink.of(MSG_KILL, decodeKill).filter((k) => k.victimId === runner.id && k.attackKind === 255);
+    expect(voidKills.length).toBe(1);
+
+    // Advance past void respawn timer -> respawns cleanly on central dais
+    sim.advance(VOID_RESPAWN_TIME_S * 1000 + 150);
+    sim.tick();
+    const respawned = sim.server.getActor(runner.id)!;
+    expect(respawned.dead).toBe(false);
+    expect(Math.hypot(respawned.x, respawned.z)).toBeLessThanOrEqual(10);
+    expect(respawned.y).toBeGreaterThanOrEqual(1.5);
+
+    // Stale pre-respawn OOB state packet must be rejected by syncPending and not re-kill
+    sendState(runner.conn, VOID_OUT_OF_BOUNDS_XZ + 40, -25, 0);
+    const afterStale = sim.server.getActor(runner.id)!;
+    expect(afterStale.dead).toBe(false);
+    expect(Math.hypot(afterStale.x, afterStale.z)).toBeLessThanOrEqual(10);
   });
 
   it('syncs and live-updates cursorStyle in MSG_ROSTER_ADD', () => {

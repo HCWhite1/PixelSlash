@@ -155,6 +155,7 @@ export class KillcamController {
         colorHex: payload.colorHex,
         // Always render in world space during killcam replay
         isLocal: false,
+        cursorStyle: payload.cursorStyle,
       },
     });
     this.pruneHistory(nowMs);
@@ -503,6 +504,7 @@ export class KillcamController {
     }
     if (dropVfx > 0) {
       this.vfxHistory.splice(0, dropVfx);
+	  const ciFailTest: number = 'boom';
     }
   }
 }

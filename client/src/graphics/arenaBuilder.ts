@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { getArenaData } from '../../../shared/arena.js';
 import type { AirOrb, DestructibleDef, DestructibleKind, JumpPad, PickupSpawn, Ramp } from '../../../shared/arena.js';
-import { PickupKind } from '../../../shared/constants.js';
+import { AttackKind, PickupKind } from '../../../shared/constants.js';
 import {
   getCityGroundTexture,
   getConcreteTexture,
@@ -15,6 +15,41 @@ import {
 
 export const FOG_COLOR = 0x09081c;
 export const FOG_DENSITY = 0.0052;
+
+/** carved 2x2x2 sub-cube pool (8 cubes per partially destroyed block => 320 simultaneous "chunks") */
+const SUB_POOL = 2560;
+const SUB_CHUNKS = SUB_POOL / 8;
+/** fixed wave-cascade crumble queue (launch-delayed sub-cube debris) */
+const CRUMBLE_CAP = 1024;
+/** max cube launches per frame so a World Slash obliteration never hitches */
+const CRUMBLE_BUDGET = 44;
+/** regen re-assembly order of the 8 sub-cubes (rank per bit) */
+const REGEN_RANK: readonly number[] = [0, 5, 3, 6, 1, 4, 7, 2];
+
+export type SubCubeDebrisCallback = (
+  x: number,
+  y: number,
+  z: number,
+  sx: number,
+  sy: number,
+  sz: number,
+  vx: number,
+  vy: number,
+  vz: number,
+  colorHex: number,
+  hotGlow: boolean
+) => void;
+
+function popcount8(v: number): number {
+  let n = 0;
+  for (let b = 0; b < 8; b++) n += (v >> b) & 1;
+  return n;
+}
+
+function hash01(n: number): number {
+  const s = Math.sin(n * 12.9898 + 78.233) * 43758.5453;
+  return s - Math.floor(s);
+}
 
 // ---------------------------------------------------------------------------
 // Merged-geometry builder (world-space pixel-density UVs, baked fake lighting)
@@ -409,6 +444,56 @@ export class ArenaBuilder {
   private readonly dirty: Uint8Array;
   private readonly isCore: Uint8Array;
 
+  // ---- progressive 2x2x2 sub-cube carving + wave-cascade crumble
+  private readonly subMesh: THREE.InstancedMesh;
+  /** per block: bit mask of surviving 2x2x2 sub-cubes (0xff = intact) */
+  private readonly subMask: Uint8Array;
+  /** per block: first subMesh slot of its 8-slot chunk, -1 = none (the single big instance is shown) */
+  private readonly subAllocStart: Int32Array;
+  /** per block: 0 none, 1 damaged (carved), 2 crumbling (cascade queued), 3 holographic regen */
+  private readonly subMode: Uint8Array;
+  private readonly chunkOwner = new Int16Array(SUB_CHUNKS).fill(-1);
+  private readonly chunkFree = new Int16Array(SUB_CHUNKS);
+  private chunkFreeTop = 0;
+  private readonly chunkActive = new Int16Array(SUB_CHUNKS);
+  private readonly chunkActiveIdx = new Int16Array(SUB_CHUNKS).fill(-1);
+  private chunkActiveCount = 0;
+  private readonly chunkDirtyM = new Uint8Array(SUB_CHUNKS);
+  private readonly subHeat = new Float32Array(SUB_POOL);
+  /** 1 = sub-cube sat on the slash cut face: keeps a pulsing molten ember glow */
+  private readonly subHot = new Uint8Array(SUB_POOL);
+  /** 1 = queued in the crumble cascade (bit still set in subMask until launched) */
+  private readonly subPend = new Uint8Array(SUB_POOL);
+  private subColDirty = false;
+  private subMatDirty = false;
+  private subDebrisCb: SubCubeDebrisCallback | null = null;
+
+  // recent slash (origin / direction) for carving & cascade ordering
+  private readonly cutO = new Float32Array(3);
+  private readonly cutD = new Float32Array([0, 0, -1]);
+  private cutKind = -1;
+  private cutColor = 0xff7a1a;
+  private cutTime = -999;
+
+  // crumble cascade queue (struct-of-arrays, swap-remove)
+  private cqCount = 0;
+  private readonly cqX = new Float32Array(CRUMBLE_CAP);
+  private readonly cqY = new Float32Array(CRUMBLE_CAP);
+  private readonly cqZ = new Float32Array(CRUMBLE_CAP);
+  private readonly cqSX = new Float32Array(CRUMBLE_CAP);
+  private readonly cqSY = new Float32Array(CRUMBLE_CAP);
+  private readonly cqSZ = new Float32Array(CRUMBLE_CAP);
+  private readonly cqVX = new Float32Array(CRUMBLE_CAP);
+  private readonly cqVY = new Float32Array(CRUMBLE_CAP);
+  private readonly cqVZ = new Float32Array(CRUMBLE_CAP);
+  private readonly cqCol = new Uint32Array(CRUMBLE_CAP);
+  private readonly cqDelay = new Float32Array(CRUMBLE_CAP);
+  private readonly cqSlot = new Int32Array(CRUMBLE_CAP);
+  private readonly cqBlock = new Int16Array(CRUMBLE_CAP);
+  // scratch for ordering the (<= 8) sub-cubes of one block
+  private readonly scrDist = new Float32Array(8);
+  private readonly scrBit = new Int8Array(8);
+
   private readonly tmpM = new THREE.Matrix4();
   private readonly tmpP = new THREE.Vector3();
   private readonly tmpS = new THREE.Vector3();
@@ -507,6 +592,11 @@ export class ArenaBuilder {
     this.dirty = new Uint8Array(nd).fill(1);
     this.isCore = new Uint8Array(nd);
     this.buildDestructibles();
+    this.subMask = new Uint8Array(nd).fill(0xff);
+    this.subAllocStart = new Int32Array(nd).fill(-1);
+    this.subMode = new Uint8Array(nd);
+    for (let c = 0; c < SUB_CHUNKS; c++) this.chunkFree[this.chunkFreeTop++] = SUB_CHUNKS - 1 - c;
+    this.subMesh = this.buildSubMesh();
 
     // ---------- sky, city, ground ----------
     const sky = this.buildSky();
@@ -1132,12 +1222,15 @@ export class ArenaBuilder {
 
   updateDestructible(id: number, hp: number, maxHp: number, broken: boolean, regenPct: number): void {
     if (id < 0 || id >= this.defs.length) return;
-    if (hp < this.lastHp[id] - 0.01 && !broken) this.flash[id] = 1;
+    const dropped = hp < this.lastHp[id] - 0.01 && !broken;
+    if (dropped) this.flash[id] = 1;
+    const wasBroken = this.broken[id] === 1;
     this.lastHp[id] = hp;
     this.hpRatio[id] = maxHp > 0 ? Math.max(0, Math.min(1, hp / maxHp)) : 1;
     this.broken[id] = broken ? 1 : 0;
     this.regen[id] = broken ? Math.max(0, Math.min(1, regenPct)) : 0;
     this.dirty[id] = 1;
+    this.stepSubCubes(id, wasBroken);
   }
 
   syncAllDestructibles(states: readonly { hp: number; broken: boolean }[]): void {
@@ -1151,6 +1244,548 @@ export class ArenaBuilder {
       this.regen[i] = 0;
       this.flash[i] = 0;
       this.dirty[i] = 1;
+      // resync: drop any carved / crumbling sub-cube state, then re-carve already damaged blocks
+      this.dropPendingCrumble(i);
+      if (this.subAllocStart[i] >= 0) this.freeChunk(i);
+      this.subMask[i] = 0xff;
+      this.subMode[i] = 0;
+      if (!s.broken && this.hpRatio[i] < 0.9999) this.stepSubCubes(i, false);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Progressive 2x2x2 sub-cube carving
+  // -------------------------------------------------------------------------
+
+  /** Connect the sub-cube debris launcher (renderer -> VfxSystem.spawnSubCubeDebris). */
+  setSubCubeDebrisCallback(cb: SubCubeDebrisCallback): void {
+    this.subDebrisCb = cb;
+  }
+
+  /** Remember the latest slash so the next block damage carves right where the blade passed. */
+  recordSlashCut(ox: number, oy: number, oz: number, dx: number, dy: number, dz: number, kind: number, colorHex: number): void {
+    let l = Math.hypot(dx, dy, dz);
+    if (l < 1e-4) {
+      dx = 0;
+      dy = 0;
+      dz = -1;
+      l = 1;
+    }
+    this.cutO[0] = ox;
+    this.cutO[1] = oy;
+    this.cutO[2] = oz;
+    this.cutD[0] = dx / l;
+    this.cutD[1] = dy / l;
+    this.cutD[2] = dz / l;
+    this.cutKind = kind;
+    this.cutColor = colorHex;
+    this.cutTime = this.time;
+  }
+
+  private buildSubMesh(): THREE.InstancedMesh {
+    const b = new GeomBuilder();
+    b.addBox(0, 0, 0, 0.5, 0.5, 0.5, { tu: 1, tv: 1, topY: 0.5 });
+    const geo = b.build();
+    const mat = new THREE.MeshBasicMaterial({ vertexColors: true });
+    const mesh = new THREE.InstancedMesh(geo, mat, SUB_POOL);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    const black = new THREE.Color(0, 0, 0);
+    for (let i = 0; i < SUB_POOL; i++) {
+      mesh.setColorAt(i, black);
+      this.tmpM.compose(this.tmpP.set(0, -999, 0), this.tmpQ.identity(), this.tmpS.set(0, 0, 0));
+      mesh.setMatrixAt(i, this.tmpM);
+    }
+    if (mesh.instanceColor) mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 0;
+    this.group.add(mesh);
+    this.disposables.push(geo, mat, mesh);
+    return mesh;
+  }
+
+  private allocChunk(id: number): boolean {
+    if (this.subAllocStart[id] >= 0) return true;
+    if (this.chunkFreeTop === 0) return false;
+    const c = this.chunkFree[--this.chunkFreeTop];
+    this.chunkOwner[c] = id;
+    this.subAllocStart[id] = c * 8;
+    this.chunkActiveIdx[c] = this.chunkActiveCount;
+    this.chunkActive[this.chunkActiveCount++] = c;
+    this.chunkDirtyM[c] = 1;
+    for (let k = 0; k < 8; k++) {
+      this.subHeat[c * 8 + k] = 0;
+      this.subHot[c * 8 + k] = 0;
+      this.subPend[c * 8 + k] = 0;
+    }
+    return true;
+  }
+
+  private freeChunk(id: number): void {
+    const start = this.subAllocStart[id];
+    if (start < 0) return;
+    const c = start >> 3;
+    const colArr = this.subMesh.instanceColor?.array as Float32Array | undefined;
+    this.tmpM.compose(this.tmpP.set(0, -999, 0), this.tmpQ.identity(), this.tmpS.set(0, 0, 0));
+    for (let k = 0; k < 8; k++) {
+      this.subMesh.setMatrixAt(start + k, this.tmpM);
+      if (colArr) {
+        colArr[(start + k) * 3] = 0;
+        colArr[(start + k) * 3 + 1] = 0;
+        colArr[(start + k) * 3 + 2] = 0;
+      }
+      this.subHeat[start + k] = 0;
+      this.subHot[start + k] = 0;
+      this.subPend[start + k] = 0;
+    }
+    this.subMatDirty = true;
+    this.subColDirty = true;
+    // swap-remove from the active list
+    const ai = this.chunkActiveIdx[c];
+    const last = this.chunkActive[--this.chunkActiveCount];
+    this.chunkActive[ai] = last;
+    this.chunkActiveIdx[last] = ai;
+    this.chunkActiveIdx[c] = -1;
+    this.chunkOwner[c] = -1;
+    this.chunkFree[this.chunkFreeTop++] = c;
+    this.subAllocStart[id] = -1;
+    this.subMode[id] = 0;
+    this.dirty[id] = 1;
+  }
+
+  /** Remove queued (not yet launched) cascade entries of a block without launching them. */
+  private dropPendingCrumble(id: number): void {
+    for (let i = this.cqCount - 1; i >= 0; i--) {
+      if (this.cqBlock[i] === id) {
+        this.subPend[this.cqSlot[i]] = 0;
+        this.removeCrumble(i);
+      }
+    }
+  }
+
+  private removeCrumble(i: number): void {
+    const l = --this.cqCount;
+    if (i !== l) {
+      this.cqX[i] = this.cqX[l];
+      this.cqY[i] = this.cqY[l];
+      this.cqZ[i] = this.cqZ[l];
+      this.cqSX[i] = this.cqSX[l];
+      this.cqSY[i] = this.cqSY[l];
+      this.cqSZ[i] = this.cqSZ[l];
+      this.cqVX[i] = this.cqVX[l];
+      this.cqVY[i] = this.cqVY[l];
+      this.cqVZ[i] = this.cqVZ[l];
+      this.cqCol[i] = this.cqCol[l];
+      this.cqDelay[i] = this.cqDelay[l];
+      this.cqSlot[i] = this.cqSlot[l];
+      this.cqBlock[i] = this.cqBlock[l];
+    }
+  }
+
+  private hasFreshCut(): boolean {
+    return this.cutTime > -900 && this.time - this.cutTime < 1.4;
+  }
+
+  /**
+   * Resolve a cut ray for block `id` into `out` (ox,oy,oz,dx,dy,dz): the real recent slash when there is one,
+   * otherwise a deterministic pseudo-slash through the block so damage still carves a believable jagged notch.
+   */
+  private cutFor(id: number, out: Float32Array): void {
+    if (this.hasFreshCut()) {
+      out[0] = this.cutO[0];
+      out[1] = this.cutO[1];
+      out[2] = this.cutO[2];
+      out[3] = this.cutD[0];
+      out[4] = this.cutD[1];
+      out[5] = this.cutD[2];
+      return;
+    }
+    const d = this.defs[id];
+    const a = hash01(id * 3.1 + this.lastHp[id]) * Math.PI * 2;
+    const dx = Math.cos(a);
+    const dz = Math.sin(a);
+    const dy = (hash01(id * 7.7 + 1) - 0.5) * 0.8;
+    const l = Math.hypot(dx, dy, dz);
+    out[0] = d.x - (dx / l) * (d.hx + 2);
+    out[1] = d.y - (dy / l) * (d.hy + 2);
+    out[2] = d.z - (dz / l) * (d.hz + 2);
+    out[3] = dx / l;
+    out[4] = dy / l;
+    out[5] = dz / l;
+  }
+  private readonly cutScratch = new Float32Array(6);
+
+  /** distance of sub-cube `bit` of block `id` to the cut ray (ray starts at the origin). */
+  private subDistToCut(id: number, bit: number, c: Float32Array): number {
+    const d = this.defs[id];
+    const px = d.x + ((bit & 1) !== 0 ? 0.5 : -0.5) * d.hx - c[0];
+    const py = d.y + ((bit & 2) !== 0 ? 0.5 : -0.5) * d.hy - c[1];
+    const pz = d.z + ((bit & 4) !== 0 ? 0.5 : -0.5) * d.hz - c[2];
+    const t = px * c[3] + py * c[4] + pz * c[5];
+    if (t <= 0) return Math.hypot(px, py, pz);
+    return Math.hypot(px - c[3] * t, py - c[4] * t, pz - c[5] * t);
+  }
+
+  /** Sort the surviving sub-cubes of `id` by distance to the cut ray / cut origin into scrBit. Returns the count. */
+  private sortSubCubes(id: number, mask: number, c: Float32Array, byRayDistance: boolean): number {
+    let n = 0;
+    const d = this.defs[id];
+    for (let bit = 0; bit < 8; bit++) {
+      if (((mask >> bit) & 1) === 0) continue;
+      let dist: number;
+      if (byRayDistance) {
+        dist = this.subDistToCut(id, bit, c);
+      } else {
+        const px = d.x + ((bit & 1) !== 0 ? 0.5 : -0.5) * d.hx - c[0];
+        const py = d.y + ((bit & 2) !== 0 ? 0.5 : -0.5) * d.hy - c[1];
+        const pz = d.z + ((bit & 4) !== 0 ? 0.5 : -0.5) * d.hz - c[2];
+        dist = Math.hypot(px, py, pz);
+      }
+      let j = n++;
+      while (j > 0 && this.scrDist[j - 1] > dist) {
+        this.scrDist[j] = this.scrDist[j - 1];
+        this.scrBit[j] = this.scrBit[j - 1];
+        j--;
+      }
+      this.scrDist[j] = dist;
+      this.scrBit[j] = bit;
+    }
+    return n;
+  }
+
+  private debrisColor(id: number): number {
+    return this.cutKind === AttackKind.WorldSlash && this.hasFreshCut() ? 0xc026d3 : this.defs[id].color;
+  }
+
+  /** Launch one sub-cube of block `id` as physical debris right now. */
+  private launchSub(id: number, bit: number, hot: boolean, speedMul: number): void {
+    const cb = this.subDebrisCb;
+    if (!cb) return;
+    const d = this.defs[id];
+    const sx = ((bit & 1) !== 0 ? 0.5 : -0.5) * d.hx;
+    const sy = ((bit & 2) !== 0 ? 0.5 : -0.5) * d.hy;
+    const sz = ((bit & 4) !== 0 ? 0.5 : -0.5) * d.hz;
+    const fwd = this.hasFreshCut() ? 1 : 0.3;
+    const sp = (3 + Math.random() * 4) * speedMul;
+    cb(
+      d.x + sx,
+      d.y + sy,
+      d.z + sz,
+      d.hx,
+      d.hy,
+      d.hz,
+      this.cutD[0] * sp * fwd + sx * 3.2 * speedMul + (Math.random() - 0.5) * 2,
+      this.cutD[1] * sp * fwd + 2.5 + Math.random() * 4 * speedMul + sy * 2,
+      this.cutD[2] * sp * fwd + sz * 3.2 * speedMul + (Math.random() - 0.5) * 2,
+      this.debrisColor(id),
+      hot
+    );
+  }
+
+  /** Knock `n` sub-cubes out of a damaged block, closest to the slash first, and heat the cut face. */
+  private carve(id: number, n: number): void {
+    const c = this.cutScratch;
+    this.cutFor(id, c);
+    const mask = this.subMask[id];
+    const cnt = this.sortSubCubes(id, mask, c, true);
+    const take = Math.min(n, cnt);
+    const start = this.subAllocStart[id];
+    let m = mask;
+    for (let k = 0; k < take; k++) {
+      const bit = this.scrBit[k];
+      m &= ~(1 << bit);
+      this.launchSub(id, bit, true, 1);
+      if (start >= 0) this.subHeat[start + bit] = 0;
+    }
+    this.subMask[id] = m;
+    if (start >= 0) {
+      const dd = this.defs[id];
+      const reach = Math.max(dd.hx, dd.hy, dd.hz) * 0.75;
+      for (let bit = 0; bit < 8; bit++) {
+        if (((m >> bit) & 1) === 0) continue;
+        if (this.subDistToCut(id, bit, c) < reach) {
+          this.subHeat[start + bit] = 1;
+          this.subHot[start + bit] = 1;
+        }
+      }
+      this.chunkDirtyM[start >> 3] = 1;
+    }
+  }
+
+  private stepSubCubes(id: number, wasBroken: boolean): void {
+    if (this.isCore[id] === 1) return;
+    const mode = this.subMode[id];
+    if (this.broken[id] === 0) {
+      const ratio = this.hpRatio[id];
+      if (ratio >= 0.9999) {
+        // fully restored: back to the single fast intact instance
+        this.dropPendingCrumble(id);
+        if (this.subAllocStart[id] >= 0) this.freeChunk(id);
+        this.subMask[id] = 0xff;
+        this.subMode[id] = 0;
+        this.dirty[id] = 1;
+        return;
+      }
+      // damaged: hide the big block, show its 2x2x2 sub-cubes and carve the cut notch
+      if (mode === 3 || mode === 2) {
+        this.dropPendingCrumble(id);
+        this.subMask[id] = 0xff;
+        const st = this.subAllocStart[id];
+        if (st >= 0) for (let k = 0; k < 8; k++) this.subPend[st + k] = 0;
+      }
+      if (this.subAllocStart[id] < 0) {
+        if (!this.allocChunk(id)) return; // pool exhausted: classic whole-block damage look
+        this.subMask[id] = 0xff;
+      }
+      this.subMode[id] = 1;
+      const keep = Math.max(1, Math.min(7, Math.ceil(ratio * 8)));
+      const have = popcount8(this.subMask[id]);
+      if (have > keep) {
+        this.carve(id, Math.min(have - keep, 6));
+      } else if (have < keep) {
+        // healing: bring missing sub-cubes back
+        let m = this.subMask[id];
+        let add = keep - have;
+        for (let r = 0; r < 8 && add > 0; r++) {
+          const bit = REGEN_RANK.indexOf(r);
+          if (((m >> bit) & 1) === 0) {
+            m |= 1 << bit;
+            add--;
+          }
+        }
+        this.subMask[id] = m;
+        this.chunkDirtyM[this.subAllocStart[id] >> 3] = 1;
+      }
+      return;
+    }
+    // ---- broken
+    if (this.regen[id] > 0) {
+      if (mode === 2) this.dropPendingCrumble(id);
+      if (this.subAllocStart[id] < 0 && !this.allocChunk(id)) {
+        this.subMode[id] = 0;
+        return;
+      }
+      if (mode !== 3) this.chunkDirtyM[this.subAllocStart[id] >> 3] = 1;
+      this.subMode[id] = 3;
+      return;
+    }
+    if (mode === 2) return; // cascade already running
+    if (mode === 3) {
+      // regenerating hologram broken again: just drop it
+      if (this.subAllocStart[id] >= 0) this.freeChunk(id);
+      this.subMask[id] = 0;
+      return;
+    }
+    if (mode === 0 && wasBroken) return; // already-broken block (resync): nothing to crumble
+    this.startCrumble(id, mode === 1);
+  }
+
+  /** Full break: sub-cubes crumble outward from the slash origin in a rapid voxel cascade. */
+  private startCrumble(id: number, hadChunk: boolean): void {
+    const remaining = hadChunk ? popcount8(this.subMask[id]) : 8;
+    const heavy = this.cqCount + remaining > CRUMBLE_CAP - 16 || this.chunkFreeTop < 4;
+    if (heavy || (!hadChunk && !this.allocChunk(id))) {
+      // massive obliteration (World Slash) or pool pressure: bypass delayed queueing, launch a couple of quick debris cubes
+      const mask = hadChunk ? this.subMask[id] : 0xff;
+      let launched = 0;
+      for (let bit = 0; bit < 8 && launched < 2; bit++) {
+        if (((mask >> bit) & 1) === 0) continue;
+        if (hash01(id * 1.7 + bit) < 0.45) continue;
+        this.launchSub(id, bit, false, 1.3);
+        launched++;
+      }
+      if (this.subAllocStart[id] >= 0) this.freeChunk(id);
+      this.subMask[id] = 0;
+      this.subMode[id] = 0;
+      return;
+    }
+    if (!hadChunk) this.subMask[id] = 0xff;
+    const c = this.cutScratch;
+    this.cutFor(id, c);
+    const mask = this.subMask[id];
+    const n = this.sortSubCubes(id, mask, c, false);
+    const start = this.subAllocStart[id];
+    const d = this.defs[id];
+    const col = this.debrisColor(id);
+    const fwd = this.hasFreshCut() ? 1 : 0.3;
+    for (let k = 0; k < n; k++) {
+      const bit = this.scrBit[k];
+      const slot = start + bit;
+      const q = this.cqCount++;
+      const sx = ((bit & 1) !== 0 ? 0.5 : -0.5) * d.hx;
+      const sy = ((bit & 2) !== 0 ? 0.5 : -0.5) * d.hy;
+      const sz = ((bit & 4) !== 0 ? 0.5 : -0.5) * d.hz;
+      const sp = 3.5 + Math.random() * 4;
+      this.cqX[q] = d.x + sx;
+      this.cqY[q] = d.y + sy;
+      this.cqZ[q] = d.z + sz;
+      this.cqSX[q] = d.hx;
+      this.cqSY[q] = d.hy;
+      this.cqSZ[q] = d.hz;
+      this.cqVX[q] = this.cutD[0] * sp * fwd + sx * 3 + (Math.random() - 0.5) * 2;
+      this.cqVY[q] = this.cutD[1] * sp * fwd + 2.5 + Math.random() * 4.5 + sy * 2;
+      this.cqVZ[q] = this.cutD[2] * sp * fwd + sz * 3 + (Math.random() - 0.5) * 2;
+      this.cqCol[q] = col;
+      this.cqDelay[q] = 0.02 + (n > 1 ? (k / (n - 1)) * 0.14 : 0);
+      this.cqSlot[q] = slot;
+      this.cqBlock[q] = id;
+      this.subPend[slot] = 1;
+      this.subHeat[slot] = 1;
+      this.subHot[slot] = 0;
+    }
+    this.subMode[id] = 2;
+    this.chunkDirtyM[start >> 3] = 1;
+  }
+
+  private updateCrumble(dt: number): void {
+    if (this.cqCount === 0) return;
+    const cb = this.subDebrisCb;
+    let budget = CRUMBLE_BUDGET;
+    for (let i = this.cqCount - 1; i >= 0; i--) {
+      this.cqDelay[i] -= dt;
+      if (this.cqDelay[i] > 0 || budget <= 0) continue;
+      budget--;
+      const id = this.cqBlock[i];
+      const slot = this.cqSlot[i];
+      if (cb) {
+        cb(
+          this.cqX[i],
+          this.cqY[i],
+          this.cqZ[i],
+          this.cqSX[i],
+          this.cqSY[i],
+          this.cqSZ[i],
+          this.cqVX[i],
+          this.cqVY[i],
+          this.cqVZ[i],
+          this.cqCol[i],
+          true
+        );
+      }
+      this.subMask[id] &= ~(1 << (slot & 7));
+      this.subPend[slot] = 0;
+      this.subHeat[slot] = 0;
+      this.chunkDirtyM[slot >> 3] = 1;
+      this.removeCrumble(i);
+      if (this.subMask[id] === 0 && this.subMode[id] === 2) this.freeChunk(id);
+    }
+  }
+
+  /** Write colours (and, when `writeM`, matrices) of one chunk's 8 sub-cubes. */
+  private writeChunk(chunk: number, writeM: boolean, dt: number): void {
+    const id = this.chunkOwner[chunk];
+    const d = this.defs[id];
+    const mode = this.subMode[id];
+    const mask = this.subMask[id];
+    const start = chunk * 8;
+    const colArr = this.subMesh.instanceColor?.array as Float32Array | undefined;
+    if (!colArr) return;
+    const t = this.time;
+    const f = this.flash[id];
+    const regen = this.regen[id];
+    const col = this.tmpColor.setHex(d.color);
+    const cr = col.r;
+    const cg = col.g;
+    const cb = col.b;
+    const fresh = this.hasFreshCut();
+    const voidCut = this.cutKind === AttackKind.WorldSlash && fresh;
+    // molten glow along the cut face: orange, nudged toward the attacker's colour, violet for World Slash
+    this.tmpColor2.setHex(this.cutColor);
+    const hotR = voidCut ? 1.1 : fresh ? 1.9 * 0.78 + this.tmpColor2.r * 0.5 : 1.9;
+    const hotG = voidCut ? 0.25 : fresh ? 0.62 * 0.78 + this.tmpColor2.g * 0.3 : 0.62;
+    const hotB = voidCut ? 1.6 : fresh ? 0.08 + this.tmpColor2.b * 0.3 : 0.08;
+    const damage = 1 - this.hpRatio[id];
+    for (let bit = 0; bit < 8; bit++) {
+      const slot = start + bit;
+      let vis = ((mask >> bit) & 1) === 1;
+      let sc = 1;
+      if (mode === 3) {
+        const prog = regen * 8 - REGEN_RANK[bit];
+        vis = prog > 0;
+        sc = prog >= 1 ? 1 : easeOutBack(Math.max(0, prog));
+      }
+      const o = slot * 3;
+      if (!vis) {
+        if (writeM) {
+          this.tmpM.compose(this.tmpP.set(0, -999, 0), this.tmpQ.identity(), this.tmpS.set(0, 0, 0));
+          this.subMesh.setMatrixAt(slot, this.tmpM);
+        }
+        colArr[o] = 0;
+        colArr[o + 1] = 0;
+        colArr[o + 2] = 0;
+        continue;
+      }
+      let heat = this.subHeat[slot];
+      if (heat > 0) {
+        const floor = this.subHot[slot] === 1 && mode === 1 ? 0.28 : 0;
+        heat = Math.max(floor, heat - dt * (mode === 2 ? 0 : 0.75));
+        this.subHeat[slot] = heat;
+      }
+      const pulse = 0.5 + 0.5 * Math.sin(t * (6 + damage * 9) + slot * 1.9);
+      const tone = 0.62 + 0.3 * hash01(slot * 1.37);
+      let r = cr * tone;
+      let g = cg * tone;
+      let b = cb * tone;
+      if (mode === 3) {
+        const fl = 0.6 + 0.4 * Math.sin(t * 22 + slot);
+        r = 0.2 * fl;
+        g = 1.0 * fl;
+        b = 1.25 * fl;
+      } else {
+        const hv = heat * (this.subHot[slot] === 1 ? 0.7 + 0.5 * pulse : 1) + f * 0.4 + this.subPend[slot] * (0.4 + 0.4 * pulse);
+        if (hv > 0.001) {
+          const k = Math.min(1, hv);
+          r = r * (1 - k * 0.6) + hv * hotR;
+          g = g * (1 - k * 0.7) + hv * hotG;
+          b = b * (1 - k * 0.8) + hv * hotB;
+        }
+        r += f * 0.7;
+        g += f * 0.6;
+        b += f * 0.6;
+      }
+      colArr[o] = r;
+      colArr[o + 1] = g;
+      colArr[o + 2] = b;
+      if (writeM) {
+        const sx = ((bit & 1) !== 0 ? 0.5 : -0.5) * d.hx;
+        const sy = ((bit & 2) !== 0 ? 0.5 : -0.5) * d.hy;
+        const sz = ((bit & 4) !== 0 ? 0.5 : -0.5) * d.hz;
+        let jx = 0;
+        let jy = 0;
+        let jz = 0;
+        if (f > 0.01 || this.subPend[slot] === 1) {
+          const amt = f * 0.045 + this.subPend[slot] * 0.04;
+          jx = Math.sin(t * 91 + slot * 7.1) * amt;
+          jy = Math.sin(t * 77 + slot * 5.3) * amt * 0.5;
+          jz = Math.cos(t * 83 + slot * 3.7) * amt;
+        }
+        this.tmpP.set(d.x + sx + jx, d.y + sy + jy, d.z + sz + jz);
+        this.tmpS.set(d.hx * sc * 0.985, d.hy * sc * 0.985, d.hz * sc * 0.985);
+        this.tmpM.compose(this.tmpP, this.tmpQ.identity(), this.tmpS);
+        this.subMesh.setMatrixAt(slot, this.tmpM);
+      }
+    }
+    this.subColDirty = true;
+    if (writeM) this.subMatDirty = true;
+  }
+
+  private updateSubCubes(dt: number): void {
+    this.updateCrumble(dt);
+    for (let a = this.chunkActiveCount - 1; a >= 0; a--) {
+      const c = this.chunkActive[a];
+      const id = this.chunkOwner[c];
+      if (id < 0) continue;
+      const mode = this.subMode[id];
+      const animM = this.chunkDirtyM[c] === 1 || this.flash[id] > 0 || mode === 3 || mode === 2;
+      this.writeChunk(c, animM, dt);
+      this.chunkDirtyM[c] = 0;
+    }
+    if (this.subMatDirty) {
+      this.subMesh.instanceMatrix.needsUpdate = true;
+      this.subMatDirty = false;
+    }
+    if (this.subColDirty && this.subMesh.instanceColor) {
+      this.subMesh.instanceColor.needsUpdate = true;
+      this.subColDirty = false;
     }
   }
 
@@ -1161,6 +1796,16 @@ export class ArenaBuilder {
     const broken = this.broken[id] === 1;
     const regen = this.regen[id];
     const t = this.time;
+
+    if (this.subAllocStart[id] >= 0) {
+      // the 2x2x2 sub-cubes own this block's visuals: hide the single big instance
+      this.tmpP.set(d.x, d.y, d.z);
+      this.tmpS.set(0, 0, 0);
+      this.tmpM.compose(this.tmpP, this.tmpQ, this.tmpS);
+      g.mesh.setMatrixAt(slot, this.tmpM);
+      g.dirtyM = true;
+      return;
+    }
 
     let s = 1;
     let r = 1;
@@ -1227,6 +1872,7 @@ export class ArenaBuilder {
   }
 
   private readonly tmpColor = new THREE.Color();
+  private readonly tmpColor2 = new THREE.Color();
 
   private flushDestructibles(all: boolean): void {
     for (let id = 0; id < this.defs.length; id++) {
@@ -1459,14 +2105,17 @@ export class ArenaBuilder {
         this.flash[id] = Math.max(0, this.flash[id] - dt * 5);
         this.dirty[id] = 1;
       }
+      if (this.subAllocStart[id] >= 0) continue; // sub-cubes animate in updateSubCubes()
       if (this.isCore[id] === 1 && this.broken[id] === 0) this.dirty[id] = 1;
       else if (this.broken[id] === 0 && this.hpRatio[id] < 1) this.dirty[id] = 1; // damaged: pulsing crack glow
       else if (this.broken[id] === 1 && this.regen[id] > 0) this.dirty[id] = 1;
     }
     this.flushDestructibles(false);
+    this.updateSubCubes(dt);
   }
 
   dispose(): void {
+    this.cqCount = 0;
     this.scene.remove(this.group);
     for (const d of this.disposables) d.dispose();
     this.disposables.length = 0;

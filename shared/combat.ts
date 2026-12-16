@@ -249,6 +249,48 @@ export function evaluateWorldSlashCorridor(
   return evaluateFlashWaveCapsule(origin, dir, length, radius, targetPos, targetRadius, targetHeight);
 }
 
+function isWithinSlashPlane(
+  origin: Vec3Like,
+  dir: Vec3Like,
+  rollRad: number,
+  slabPad: number,
+  d: { x: number; y: number; z: number; hx: number; hy: number; hz: number }
+): boolean {
+  const dirLen = Math.hypot(dir.x, dir.y, dir.z);
+  const fx = dirLen > 1e-4 ? dir.x / dirLen : 0;
+  const fy = dirLen > 1e-4 ? dir.y / dirLen : 0;
+  const fz = dirLen > 1e-4 ? dir.z / dirLen : -1;
+
+  // Camera right = normalize(dir x (0, 1, 0)) = (-fz, 0, fx)
+  let rx = -fz;
+  let ry = 0;
+  let rz = fx;
+  const rLen = Math.hypot(rx, rz);
+  if (rLen < 1e-4) {
+    rx = 1;
+    ry = 0;
+    rz = 0;
+  } else {
+    rx /= rLen;
+    rz /= rLen;
+  }
+
+  // Camera up = right x dir
+  const ux = ry * fz - rz * fy;
+  const uy = rz * fx - rx * fz;
+  const uz = rx * fy - ry * fx;
+
+  const s = Math.sin(rollRad);
+  const c = Math.cos(rollRad);
+  const nx = -s * rx + c * ux;
+  const ny = -s * ry + c * uy;
+  const nz = -s * rz + c * uz;
+
+  const proj = Math.abs(nx) * d.hx + Math.abs(ny) * d.hy + Math.abs(nz) * d.hz;
+  const dist = Math.abs((d.x - origin.x) * nx + (d.y - origin.y) * ny + (d.z - origin.z) * nz);
+  return dist <= proj + slabPad;
+}
+
 export function evaluateDestructibleHits(
   kind: AttackKind,
   origin: Vec3Like,
@@ -287,7 +329,7 @@ export function evaluateDestructibleHits(
 
   if (kind === AttackKind.FlashWave) {
     const len = spec.range * (0.7 + clampedCharge * 0.75);
-    const rad = 0.85 + clampedCharge * 1.95;
+    const rad = 0.45 + Math.pow(clampedCharge, 1.35) * 1.95;
     for (let i = 0; i < arena.destructibles.length; i++) {
       if (brokenMask[i]) continue;
       const d = arena.destructibles[i];
@@ -327,10 +369,11 @@ export function evaluateDestructibleHits(
     return hits;
   }
 
-  // Tight M1 carving for Slash1/Slash2, wider sweep for Slash3/Uppercut
-  const range = (kind === AttackKind.Slash1 || kind === AttackKind.Slash2 ? spec.range * 0.92 : spec.range) * reachMult;
-  const coneDot = kind === AttackKind.Slash1 || kind === AttackKind.Slash2 ? 0.68 : spec.coneDot;
-  const padRadius = kind === AttackKind.Slash1 || kind === AttackKind.Slash2 ? 0.12 : 0.35;
+  // Tight surgical slash-plane carving along M1/M2/M3/Uppercut cut lines
+  const isLightSlash = kind === AttackKind.Slash1 || kind === AttackKind.Slash2;
+  const range = (isLightSlash ? spec.range * 0.92 : spec.range) * reachMult;
+  const coneDot = isLightSlash ? 0.68 : spec.coneDot;
+  const padRadius = isLightSlash ? 0.12 : 0.32;
 
   forEachDestructibleInXZ(
     arena,
@@ -343,7 +386,7 @@ export function evaluateDestructibleHits(
       const d = arena.destructibles[id];
       const boxRadius = Math.max(d.hx, d.hz) + padRadius;
       if (
-        evaluateMeleeArcHit(
+        !evaluateMeleeArcHit(
           origin,
           dir,
           range,
@@ -353,8 +396,25 @@ export function evaluateDestructibleHits(
           d.hy * 2
         )
       ) {
-        hits.push(d.id);
+        return;
       }
+
+      if (kind === AttackKind.Slash1) {
+        if (!isWithinSlashPlane(origin, dir, -0.55, 0.48, d)) return;
+      } else if (kind === AttackKind.Slash2) {
+        if (!isWithinSlashPlane(origin, dir, 0.55, 0.48, d)) return;
+      } else if (kind === AttackKind.Slash3) {
+        if (
+          !isWithinSlashPlane(origin, dir, -0.65, 0.55, d) &&
+          !isWithinSlashPlane(origin, dir, 0.65, 0.55, d)
+        ) {
+          return;
+        }
+      } else if (kind === AttackKind.Uppercut) {
+        if (!isWithinSlashPlane(origin, dir, Math.PI * 0.5, 0.72, d)) return;
+      }
+
+      hits.push(d.id);
     }
   );
 

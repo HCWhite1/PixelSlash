@@ -1,8 +1,9 @@
 import './ui/styles.css';
 
-import { getArenaData, raycastArenaSurface, type AirOrbKind } from '../../shared/arena.js';
+import { CENTER_SPAWNS, getArenaData, raycastArenaSurface, type AirOrbKind } from '../../shared/arena.js';
 import { ATTACK_SPECS, computeBlockDamage, evaluateDestructibleHits } from '../../shared/combat.js';
 import {
+  ARENA_HALF_EXTENT,
   AttackKind,
   CORE_EXPLOSION_RADIUS,
   CURSOR_COLORS,
@@ -273,6 +274,8 @@ class PixelSlashApp {
   private awaitingServerSpawnSync = false;
   private sawServerDead = false;
   private respawnSent = false;
+  private lastDeathWasVoid = false;
+  private lastRespawnSendMs = 0;
 
   // Combat cooldowns (ms timestamps via performance.now())
   private globalAttackReadyAtMs = 0;
@@ -692,6 +695,7 @@ class PixelSlashApp {
       charge: msg.charge,
       colorHex,
       isLocal: false,
+      cursorStyle: entry?.cursorStyle ?? 0,
     };
 
     this.renderer.spawnAttackVfx(vfxPayload);
@@ -716,7 +720,8 @@ class PixelSlashApp {
       msg.charge,
       colorHex,
       flameBoost,
-      false
+      false,
+      entry?.cursorStyle ?? 0
     );
   }
 
@@ -963,6 +968,8 @@ class PixelSlashApp {
     this.awaitingServerSpawnSync = true;
     this.sawServerDead = false;
     this.respawnSent = false;
+    this.lastDeathWasVoid = !isPlayerKill;
+    this.lastRespawnSendMs = 0;
     this.flow = Math.max(0, this.flow * 0.35);
 
     if (isPlayerKill) {
@@ -990,9 +997,14 @@ class PixelSlashApp {
     if (this.killcam.isActive()) return;
     if (this.respawnTimer <= 0.35) {
       if (this.net.isConnected()) {
-        this.net.sendRespawn();
+        const nowMs = performance.now();
+        if (!this.respawnSent || nowMs - this.lastRespawnSendMs >= 500) {
+          this.net.sendRespawn();
+          this.respawnSent = true;
+          this.lastRespawnSendMs = nowMs;
+        }
       } else {
-        this.respawnAtBestSpawn(true);
+        this.respawnAtBestSpawn(true, this.lastDeathWasVoid);
       }
     }
   }
@@ -1001,6 +1013,7 @@ class PixelSlashApp {
     this.killcam.stop();
     this.stopWorldSlashChargeAudio();
     this.nearAirOrb = null;
+    this.lastDeathWasVoid = false;
     this.motion = createInitialMotionState(x, y, z, yaw);
     this.input.setLook(yaw, 0);
     this.localHp = hp;
@@ -1009,13 +1022,14 @@ class PixelSlashApp {
     this.pendingSlam = false;
   }
 
-  private respawnAtBestSpawn(notifyServer: boolean): void {
+  private respawnAtBestSpawn(notifyServer: boolean, preferCenter = false): void {
     this.killcam.stop();
     this.stopWorldSlashChargeAudio();
     this.nearAirOrb = null;
     this.localHasWorldSlash = false;
+    this.lastDeathWasVoid = false;
     this.input.setWorldSlashAvailable(false);
-    const spawns = this.arena.spawns;
+    const spawns = preferCenter ? CENTER_SPAWNS : this.arena.spawns;
     let bestSpawn = spawns[0] ?? { x: 0, y: 2, z: 32, yaw: 0 };
 
     if (spawns.length > 0) {
@@ -1111,13 +1125,14 @@ class PixelSlashApp {
     charge: number,
     colorHex: number,
     flameBoost: boolean,
-    isLocal: boolean
+    isLocal: boolean,
+    cursorStyle = 0
   ): void {
     if (kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova) {
       let hitAny = false;
       const origin = { x: ox, y: oy + 0.35, z: oz };
 
-      // Downward ground debris directly beneath slam/nova (static floor/ramp only; destructible blocks handle their own 3D break VFX)
+      // Downward ground debris + 3D pixel fissures directly beneath slam/nova
       const downHit = raycastArenaSurface(origin, { x: 0, y: -1, z: 0 }, 3.5, this.brokenMask);
       if (downHit && downHit.destructibleId === -1) {
         hitAny = true;
@@ -1130,14 +1145,21 @@ class PixelSlashApp {
           downHit.nz,
           kind,
           colorHex,
-          flameBoost
+          flameBoost,
+          false,
+          dx,
+          0,
+          dz,
+          charge,
+          cursorStyle
         );
       }
 
       // Outward cardinal wall/pillar debris within blast radius (static walls/ramps only)
       const radialReach = kind === AttackKind.FlashSlam ? 5.2 + charge * 2.0 : 4.8;
       for (let i = 0; i < CARDINAL_RAYS.length; i++) {
-        const wallHit = raycastArenaSurface(origin, CARDINAL_RAYS[i], radialReach, this.brokenMask);
+        const ray = CARDINAL_RAYS[i];
+        const wallHit = raycastArenaSurface(origin, ray, radialReach, this.brokenMask);
         if (wallHit && wallHit.destructibleId === -1) {
           hitAny = true;
           this.renderer.spawnSurfaceScarVfx(
@@ -1149,7 +1171,13 @@ class PixelSlashApp {
             wallHit.nz,
             kind,
             colorHex,
-            flameBoost
+            flameBoost,
+            false,
+            ray.x,
+            ray.y,
+            ray.z,
+            charge,
+            cursorStyle
           );
         }
       }
@@ -1183,7 +1211,13 @@ class PixelSlashApp {
       hit.nz,
       kind,
       colorHex,
-      flameBoost
+      flameBoost,
+      false,
+      dx,
+      dy,
+      dz,
+      charge,
+      cursorStyle
     );
 
     const dist = Math.hypot(
@@ -1222,6 +1256,7 @@ class PixelSlashApp {
       charge: clampedCharge,
       colorHex,
       isLocal: true,
+      cursorStyle: this.shop.equippedStyle,
     };
 
     this.renderer.spawnAttackVfx(vfxPayload);
@@ -1239,7 +1274,8 @@ class PixelSlashApp {
       clampedCharge,
       colorHex,
       flameBoost,
-      true
+      true,
+      this.shop.equippedStyle
     );
 
     this.net.sendAttack({
@@ -1428,6 +1464,7 @@ class PixelSlashApp {
 
     const horizSpeed = Math.hypot(this.motion.vel.x, this.motion.vel.z);
     const cdMult = getKillstreakTier(this.localStreak).cooldownMult;
+    const styleId = this.shop.equippedStyle;
 
     // 0. World Slash Release (5.0s full RMB charge -> reality-cleaving beam!)
     if (this.input.consumeWorldSlashRelease(nowMs)) {
@@ -1454,7 +1491,7 @@ class PixelSlashApp {
       this.wheelUpReadyAtMs = nowMs + cdMs;
       this.pendingUppercut = true;
       this.renderer.triggerViewmodelAttack(AttackKind.Uppercut, 0);
-      this.audio.playUppercut();
+      this.audio.playUppercut(styleId);
       this.renderer.triggerScreenShake(0.22);
       this.hud.triggerCrosshairSlash(AttackKind.Uppercut);
       this.addFlow(12);
@@ -1478,7 +1515,7 @@ class PixelSlashApp {
         this.wheelDownCdSpanMs = cdMs;
         this.wheelDownReadyAtMs = nowMs + cdMs;
         this.renderer.triggerViewmodelAttack(AttackKind.FlashNova, 0);
-        this.audio.playSlamImpact(0.72);
+        this.audio.playSlamImpact(0.72, styleId);
         this.renderer.triggerScreenShake(0.32);
         this.hud.triggerCrosshairSlash(AttackKind.FlashNova);
         this.addFlow(14);
@@ -1494,7 +1531,7 @@ class PixelSlashApp {
       if (releasedCharge !== null) {
         this.globalAttackReadyAtMs = nowMs + ATTACK_SPECS[AttackKind.FlashWave].cooldownMs * cdMult;
         this.renderer.triggerViewmodelAttack(AttackKind.FlashWave, releasedCharge);
-        this.audio.playFlashWave(releasedCharge);
+        this.audio.playFlashWave(releasedCharge, styleId);
         this.renderer.triggerScreenShake(0.13 + releasedCharge * 0.28);
         this.hud.triggerCrosshairSlash(AttackKind.FlashWave);
         if (releasedCharge >= 0.72) {
@@ -1511,7 +1548,7 @@ class PixelSlashApp {
       const kind = this.input.consumeLmbSlash(nowMs);
       this.globalAttackReadyAtMs = nowMs + ATTACK_SPECS[kind].cooldownMs * cdMult;
       this.renderer.triggerViewmodelAttack(kind, 0);
-      this.audio.playSlash(kind);
+      this.audio.playSlash(kind, styleId);
       this.renderer.triggerScreenShake(kind === AttackKind.Slash3 ? 0.2 : 0.08);
       this.hud.triggerCrosshairSlash(kind);
       if (horizSpeed >= 24) {
@@ -1523,6 +1560,7 @@ class PixelSlashApp {
   }
 
   private sendCurrentState(nowMs: number, force = false): void {
+    if (this.motion.dead && !force) return;
     let flags = getMotionFlags(this.motion);
     if (!this.motion.dead && this.localHasWorldSlash) flags |= FLAG_WORLD_SLASH;
     if (!this.motion.dead && this.input.isWorldSlashCharging()) flags |= FLAG_WS_CHARGING;
@@ -1586,12 +1624,13 @@ class PixelSlashApp {
         }
         if (this.respawnTimer <= 0 && !this.killcam.isActive()) {
           if (this.net.isConnected()) {
-            if (!this.respawnSent) {
+            if (!this.respawnSent || nowMs - this.lastRespawnSendMs >= 500) {
               this.net.sendRespawn();
               this.respawnSent = true;
+              this.lastRespawnSendMs = nowMs;
             }
           } else {
-            this.respawnAtBestSpawn(false);
+            this.respawnAtBestSpawn(false, this.lastDeathWasVoid);
           }
         }
       } else {
@@ -1695,10 +1734,15 @@ class PixelSlashApp {
           }
         }
 
+        const snapInSafeArena =
+          selfSnap.y > -4 &&
+          Math.abs(selfSnap.x) <= ARENA_HALF_EXTENT + 2 &&
+          Math.abs(selfSnap.z) <= ARENA_HALF_EXTENT + 2;
         if (
           this.inGame &&
           this.awaitingServerSpawnSync &&
-          (!this.motion.dead || this.sawServerDead || this.respawnTimer <= 0.15)
+          snapInSafeArena &&
+          (!this.motion.dead || this.sawServerDead || this.respawnSent)
         ) {
           const wasDead = this.motion.dead;
           this.snapToServerActor(selfSnap.x, selfSnap.y, selfSnap.z, selfSnap.yaw, selfSnap.hp || MAX_HP);
@@ -1931,7 +1975,7 @@ class PixelSlashApp {
 
     if (ev.slamLanded) {
       const intensity = Math.max(0.25, Math.min(1, (ev.slamImpactSpeed - 18) / 26));
-      this.audio.playSlamImpact(intensity);
+      this.audio.playSlamImpact(intensity, this.shop.equippedStyle);
       this.renderer.triggerScreenShake(0.32 + intensity * 0.42);
       this.hud.triggerCrosshairSlash(AttackKind.FlashSlam);
       this.addFlow(18);

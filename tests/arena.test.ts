@@ -422,4 +422,15 @@ describe('arena: jump pads & bounds', () => {
     expect(eastRes.onRamp).toBe(true);
     expect(eastClimbPos.y).toBeGreaterThan(0.2);
   });
+
+  it('subdivides destructible sky-bridges into carvable <= 1.6m voxel tiles clear of ramps', () => {
+    const bridges = arena.destructibles.filter((d) => d.kind === 'bridge');
+    expect(bridges.length).toBeGreaterThanOrEqual(100);
+    for (const b of bridges) {
+      expect(b.hx * 2).toBeLessThanOrEqual(1.61);
+      expect(b.hz * 2).toBeLessThanOrEqual(1.61);
+      expect(b.hx).toBeGreaterThan(PLAYER_RADIUS);
+      expect(b.hz).toBeGreaterThan(PLAYER_RADIUS);
+    }
+  });
 });
