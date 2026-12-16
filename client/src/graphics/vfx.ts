@@ -1182,6 +1182,11 @@ export class VfxSystem {
     this.spawnVoxel(x, y, z, vx, vy, vz, 1.7 + Math.random() * 1.3, 0.1 + Math.random() * 0.09, r, g, b, 1);
   }
 
+  /** Single drifting sakura petal (movement trail accent for the Katana cursor). */
+  spawnPetalAccent(x: number, y: number, z: number, vx: number, vz: number): void {
+    this.spawnPetal(x, y, z, vx, 0.4 + Math.random() * 0.8, vz);
+  }
+
   private petalsAlongSpan(count: number, speed: number): void {
     const sa = this.sa;
     for (let k = 0; k < count; k++) {
@@ -2240,7 +2245,7 @@ export class VfxSystem {
 
     if (crater || isWorld) {
       // radial fissures fanning out of the impact
-      const spokes = isWorld ? 9 : kind === AttackKind.FlashNova ? 8 : 7;
+      const spokes = isWorld ? 6 : kind === AttackKind.FlashNova ? 8 : 7;
       const len = (isWorld ? 5.2 : 2.7) * (1 + ch * 0.35);
       const off = Math.random() * 6.28;
       for (let k = 0; k < spokes; k++) {
@@ -2254,7 +2259,7 @@ export class VfxSystem {
         const lx = -(tx * sa) + bx * ca;
         const ly = -(ty * sa) + by * ca;
         const lz = -(tz * sa) + bz * ca;
-        this.fissurePath(cx, cy, cz, dirx, diry, dirz, lx, ly, lz, 0.5, len * (0.65 + Math.random() * 0.5), 0.2, style, isWorld, isWorld ? 1.5 : 1);
+        this.fissurePath(cx, cy, cz, dirx, diry, dirz, lx, ly, lz, 0.5, len * (0.65 + Math.random() * 0.5), 0.2, style, isWorld, isWorld ? 1.8 : 1);
       }
     } else {
       const L = (heavy ? 3.2 : 2.3) * (1 + ch * 0.6);
@@ -2524,6 +2529,8 @@ export class VfxSystem {
           this.waveVoid[i] === 1
         );
       }
+      const ws = this.waveStyle[i];
+      if (ws !== 0) this.waveStyleTrail(i, wsc, dt);
     }
 
     // ---- World Slash rifts
@@ -2704,6 +2711,241 @@ export class VfxSystem {
       fl.instanceColor.needsUpdate = true;
       this.flameColDirty = false;
     }
+
+    // ---- 3D pixel lightning / beams / cut-lines + surface fissure cubes
+    this.updateBolts(dt);
+    this.updateFissures(dt);
+  }
+
+  /** Style-specific wake behind a travelling FlashWave crescent. */
+  private waveStyleTrail(i: number, sc: number, dt: number): void {
+    const style = this.waveStyle[i];
+    const px = this.wavePos[i * 3];
+    const py = this.wavePos[i * 3 + 1];
+    const pz = this.wavePos[i * 3 + 2];
+    const dx = this.waveDir[i * 3];
+    const dy = this.waveDir[i * 3 + 1];
+    const dz = this.waveDir[i * 3 + 2];
+    const sp = 1.6 * sc;
+    switch (style) {
+      case 1: // matrix bits + digital rail pulses
+        for (let k = 0; k < 2; k++) {
+          this.spawnVoxel(
+            px + (Math.random() - 0.5) * sp * 1.6,
+            py + (Math.random() - 0.5) * sp,
+            pz + (Math.random() - 0.5) * sp * 1.6,
+            -dx * 2,
+            (Math.random() - 0.3) * 1.4,
+            -dz * 2,
+            0.3 + Math.random() * 0.25,
+            0.06 + Math.random() * 0.05,
+            0.3,
+            1.9,
+            1.4
+          );
+        }
+        if (Math.random() < 7 * dt) {
+          this.spawnMatrixRail(px - dx * 4.2, py - dy * 4.2, pz - dz * 4.2, px - dx * 0.6, py - dy * 0.6, pz - dz * 0.6, 6, 0.04, 0.2, 0x00ffd5, 0xeafffb);
+        }
+        break;
+      case 2: // dense firestorm
+        for (let k = 0; k < 2; k++) {
+          this.spawnFlame(
+            px + (Math.random() - 0.5) * sp * 1.8,
+            py + (Math.random() - 0.5) * sp,
+            pz + (Math.random() - 0.5) * sp * 1.8,
+            -dx * 3 + (Math.random() - 0.5) * 2,
+            1.5 + Math.random() * 3,
+            -dz * 3 + (Math.random() - 0.5) * 2,
+            0.4 + Math.random() * 0.3,
+            0.2 + Math.random() * 0.14
+          );
+        }
+        break;
+      case 3: // prismatic cube beams
+        for (let k = 0; k < 2; k++) {
+          const t = 0.4 + Math.random() * 2.6;
+          const mag = (k + (this.vHead & 1)) % 2 === 0;
+          this.spawnVoxel(
+            px - dx * t + (Math.random() - 0.5) * sp * 0.4,
+            py - dy * t + (Math.random() - 0.5) * sp * 0.4,
+            pz - dz * t + (Math.random() - 0.5) * sp * 0.4,
+            -dx * 3,
+            (Math.random() - 0.5) * 0.8,
+            -dz * 3,
+            0.22 + Math.random() * 0.12,
+            0.07 + Math.random() * 0.05,
+            mag ? 2 : 0.2,
+            mag ? 0.25 : 1.7,
+            mag ? 1.5 : 2
+          );
+        }
+        if (Math.random() < 5 * dt) {
+          this.spawnPixelBeam(px - dx * 5, py - dy * 5, pz - dz * 5, px, py, pz, 0.035, 0.12, 0xffffff, (this.vHead & 1) === 0 ? 0xff2a85 : 0x00f5ff);
+        }
+        break;
+      case 4: // electric spark forks
+        if (Math.random() < 16 * dt) {
+          const sx = px + (Math.random() - 0.5) * sp * 1.7;
+          const sy = py + (Math.random() - 0.5) * sp;
+          const sz = pz + (Math.random() - 0.5) * sp * 1.7;
+          this.spawnPixelLightning(
+            sx,
+            sy,
+            sz,
+            sx + (Math.random() - 0.5) * 3.2 - dx * 1.2,
+            sy + (Math.random() - 0.5) * 2.4,
+            sz + (Math.random() - 0.5) * 3.2 - dz * 1.2,
+            3,
+            0.3,
+            0.045,
+            0.13,
+            0x38e8ff,
+            0xffffff,
+            1
+          );
+        }
+        this.spawnVoxel(px + (Math.random() - 0.5) * sp * 1.6, py + (Math.random() - 0.5) * sp, pz + (Math.random() - 0.5) * sp * 1.6, -dx * 3, (Math.random() - 0.5) * 2, -dz * 3, 0.22, 0.06, 0.7, 1.8, 2);
+        break;
+      case 5: // sakura petals + crimson sparks
+        if (Math.random() < 0.65) {
+          this.spawnPetal(
+            px - dx * (0.6 + Math.random() * 1.6) + (Math.random() - 0.5) * sp * 1.4,
+            py + (Math.random() - 0.5) * sp,
+            pz - dz * (0.6 + Math.random() * 1.6) + (Math.random() - 0.5) * sp * 1.4,
+            -dx * 2 + (Math.random() - 0.5) * 1.5,
+            (Math.random() - 0.3) * 1.5,
+            -dz * 2 + (Math.random() - 0.5) * 1.5
+          );
+        }
+        this.spawnVoxel(px + (Math.random() - 0.5) * sp * 1.6, py + (Math.random() - 0.5) * sp, pz + (Math.random() - 0.5) * sp * 1.6, -dx * 4, (Math.random() - 0.3) * 1.5, -dz * 4, 0.25 + Math.random() * 0.15, 0.06, 2, 0.2, 0.42);
+        break;
+      default:
+        break;
+    }
+  }
+
+  /** Flicker / fade the pooled 3D bolt, beam, cut-line and matrix-rail boxes. Zero allocation. */
+  private updateBolts(dt: number): void {
+    if (this.boltsActive === 0) return;
+    const ft = this.flameTime;
+    const ic = this.bolts.instanceColor;
+    for (let i = 0; i < BOLT_POOL; i++) {
+      if (this.balive[i] === 0) continue;
+      const remain = this.blife[i] - dt;
+      this.blife[i] = remain;
+      const max = this.bmax[i];
+      if (remain > max) continue; // still waiting for its delay
+      if (remain <= 0) {
+        this.balive[i] = 0;
+        this.boltsActive--;
+        this.m4.compose(this.v1.set(0, -999, 0), this.q.identity(), this.zeroScale);
+        this.bolts.setMatrixAt(i, this.m4);
+        ic?.setXYZ(i, 0, 0, 0);
+        this.boltMatDirty = true;
+        this.boltColDirty = true;
+        continue;
+      }
+      const t = 1 - remain / max;
+      const kind = this.bkind[i];
+      const seed = this.bseed[i];
+      let inten = 1;
+      let thick = 1;
+      let grow = 1;
+      if (kind === 0) {
+        // lightning: sharp strobing flicker, then a hard snap-off
+        const fl = Math.sin(ft * 65 + seed * 3.1);
+        inten = t < 0.72 ? (fl > -0.35 ? 1.1 : 0.3) : fl > 0.15 ? 0.85 : 0;
+        thick = (1 - t * 0.42) * (0.82 + 0.22 * Math.sin(ft * 47 + seed * 1.3));
+        if (t > 0.94) inten = 0;
+      } else if (kind === 1) {
+        // beam: instant flash, razor taper
+        thick = t < 0.1 ? t / 0.1 : Math.max(0.05, 1 - Math.pow((t - 0.1) / 0.9, 1.5));
+        inten = 1.15 - t * 0.5;
+      } else if (kind === 2) {
+        // iaijutsu cut: draws in fast, lingers bright, then tightens razor-thin
+        grow = easeOutCubic(Math.min(1, t / 0.14));
+        thick = t < 0.5 ? 1 : Math.max(0.04, 1 - Math.pow((t - 0.5) / 0.5, 1.3));
+        inten = t < 0.55 ? 1.15 : 1.15 - (t - 0.55) * 1.3;
+      } else {
+        // matrix rail: cubes pop in sequence and strobe
+        const reveal = seed * 0.012;
+        if (t < reveal) {
+          inten = 0;
+        } else {
+          const on = Math.sin(ft * 38 - seed * 0.9 + (this.bpart[i] === 1 ? 1.2 : 0));
+          inten = on > -0.3 ? 1.1 : 0.25;
+        }
+        thick = 1 - t * 0.55;
+      }
+      if (inten <= 0.01 || thick <= 0.01) {
+        this.m4.compose(this.v1.set(0, -999, 0), this.q.identity(), this.zeroScale);
+        this.bolts.setMatrixAt(i, this.m4);
+        ic?.setXYZ(i, 0, 0, 0);
+        this.boltMatDirty = true;
+        this.boltColDirty = true;
+        continue;
+      }
+      const part = this.bpart[i];
+      const L = this.bsy[i] * grow;
+      // cut-lines draw from their start point: slide the centre as the length grows
+      const shift = kind === 2 && part !== 2 ? (this.bsy[i] * (grow - 1)) * 0.5 : 0;
+      this.v1.set(this.bpx[i] + this.bdx[i] * shift, this.bpy[i] + this.bdy[i] * shift, this.bpz[i] + this.bdz[i] * shift);
+      this.q.set(this.bq[i * 4], this.bq[i * 4 + 1], this.bq[i * 4 + 2], this.bq[i * 4 + 3]);
+      if (part === 2) {
+        const e = this.bsx[i] * thick;
+        this.v2.set(e, this.bsy[i] * thick, e);
+      } else {
+        this.v2.set(this.bsx[i] * thick, L, this.bsz[i] * thick);
+      }
+      this.m4.compose(this.v1, this.q, this.v2);
+      this.bolts.setMatrixAt(i, this.m4);
+      const k = inten;
+      if (part === 0) ic?.setXYZ(i, this.bc1[i * 3] * k, this.bc1[i * 3 + 1] * k, this.bc1[i * 3 + 2] * k);
+      else ic?.setXYZ(i, this.bc2[i * 3] * k, this.bc2[i * 3 + 1] * k, this.bc2[i * 3 + 2] * k);
+      this.boltMatDirty = true;
+      this.boltColDirty = true;
+    }
+    if (this.boltMatDirty) {
+      this.bolts.instanceMatrix.needsUpdate = true;
+      this.boltMatDirty = false;
+    }
+    if (this.boltColDirty && ic) {
+      ic.needsUpdate = true;
+      this.boltColDirty = false;
+    }
+  }
+
+  /** Cool hot fissure cores into dark char, then sink every cube cleanly into its surface. */
+  private updateFissures(dt: number): void {
+    if (this.fsActive === 0) return;
+    const ft = this.flameTime;
+    for (let i = 0; i < FISSURE_POOL; i++) {
+      if (this.fsAlive[i] === 0) continue;
+      const age = this.fsAge[i] + dt;
+      this.fsAge[i] = age;
+      if (age >= this.fsMax[i]) {
+        this.fsAlive[i] = 0;
+        this.fsActive--;
+        this.m4.compose(this.v1.set(0, -999, 0), this.q.identity(), this.zeroScale);
+        this.fissures.setMatrixAt(i, this.m4);
+        this.fissures.instanceColor?.setXYZ(i, 0, 0, 0);
+        this.fsMatDirty = true;
+        this.fsColDirty = true;
+        continue;
+      }
+      this.writeFissure(i, ft);
+      this.fsMatDirty = true;
+      this.fsColDirty = true;
+    }
+    if (this.fsMatDirty) {
+      this.fissures.instanceMatrix.needsUpdate = true;
+      this.fsMatDirty = false;
+    }
+    if (this.fsColDirty && this.fissures.instanceColor) {
+      this.fissures.instanceColor.needsUpdate = true;
+      this.fsColDirty = false;
+    }
   }
 
   dispose(): void {
@@ -2725,5 +2967,10 @@ export class VfxSystem {
     this.voxels.dispose();
     (this.flames.material as THREE.Material).dispose();
     this.flames.dispose();
+    (this.bolts.material as THREE.Material).dispose();
+    this.bolts.dispose();
+    (this.fissures.material as THREE.Material).dispose();
+    this.fissures.dispose();
+    this.fissureGeo.dispose();
   }
 }

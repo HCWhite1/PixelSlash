@@ -218,7 +218,14 @@ function buildVoidRing(): THREE.BufferGeometry {
 // Cosmetic styles (build once, shared by every rig)
 // ---------------------------------------------------------------------------
 
-/** material role -> geometry. All coordinates live in the rig frame (face normal +Z, centred on origin). */
+type Role = 'dark' | 'light' | 'tint' | 'hot' | 'bright' | 'glass' | 'gold';
+const ROLES: readonly Role[] = ['dark', 'light', 'tint', 'hot', 'bright', 'glass', 'gold'];
+type AnimPos = readonly [number, number, number];
+
+/**
+ * material role -> geometry. All coordinates live in the rig frame (face normal +Z, centred on origin).
+ * Special styles (1..5) are FULL replacements of the Classic arrow: sculpted along the blade axis (DIR_X, DIR_Y).
+ */
 interface StyleParts {
   dark?: THREE.BufferGeometry;
   light?: THREE.BufferGeometry;
@@ -226,6 +233,21 @@ interface StyleParts {
   hot?: THREE.BufferGeometry;
   bright?: THREE.BufferGeometry;
   glass?: THREE.BufferGeometry;
+  gold?: THREE.BufferGeometry;
+  /** additive neon silhouette shell (players' accent colour) so enemies stay visible; avatars only */
+  rimGeo?: THREE.BufferGeometry;
+  /** animated sub-groups: primary / secondary geometry, built around the group's own origin */
+  animAGeo?: THREE.BufferGeometry;
+  animBGeo?: THREE.BufferGeometry;
+  animCGeo?: THREE.BufferGeometry;
+  animAGeo2?: THREE.BufferGeometry;
+  animBGeo2?: THREE.BufferGeometry;
+  animCGeo2?: THREE.BufferGeometry;
+  /** material role of each sub-group's primary / secondary geometry */
+  animRole?: readonly [Role, Role, Role];
+  animRole2?: readonly [Role, Role, Role];
+  /** rest placement (s, o, z in pixel units) of each sub-group along the blade axis */
+  animPos?: readonly [AnimPos, AnimPos, AnimPos];
   arcs?: THREE.BufferGeometry[];
 }
 
@@ -236,20 +258,28 @@ const DIR_X = -Math.sin(LEAN);
 const DIR_Y = Math.cos(LEAN);
 const NRM_X = Math.cos(LEAN);
 const NRM_Y = Math.sin(LEAN);
-const TIP_X = (0.5 - MASK_COLS / 2) * P;
-const TIP_Y = (MASK_ROWS / 2 - 0.5) * P;
+const AXIS_DIR = new THREE.Vector3(DIR_X, DIR_Y, 0);
 
-const mx = (cx: number): number => (cx - MASK_COLS / 2) * P;
-const my = (cy: number): number => (MASK_ROWS / 2 - cy) * P;
-
-/** box in pixel-grid units: (cx, cy) continuous pixel coords (pixel c,r spans [c,c+1]x[r,r+1]), sizes in pixels. */
-function pbox(b: BoxBuilder, cx: number, cy: number, z: number, hw: number, hh: number, hz: number, rot = 0): void {
-  b.box(mx(cx), my(cy), z * P, hw * P, hh * P, hz * P, rot);
+/**
+ * Box placed along the blade axis: s = distance along (DIR_X, DIR_Y) (-8.5 pommel .. +12 tip),
+ * o = sideways offset along (NRM_X, NRM_Y), z = depth; hw = half width (sideways), hh = half length (along the blade),
+ * hz = half depth, all in pixel units. rotOffset tilts the box about the face normal relative to the blade axis.
+ */
+function sbox(b: BoxBuilder, s: number, o: number, z: number, hw: number, hh: number, hz: number, rotOffset = 0): void {
+  b.box((DIR_X * s + NRM_X * o) * P, (DIR_Y * s + NRM_Y * o) * P, z * P, hw * P, hh * P, hz * P, LEAN + rotOffset);
 }
 
-/** box placed along the tip axis: s = distance beyond the tip, o = sideways offset, all in pixel units. */
-function tbox(b: BoxBuilder, s: number, o: number, z: number, hw: number, hh: number, hz: number, rot = LEAN): void {
-  b.box(TIP_X + (DIR_X * s + NRM_X * o) * P, TIP_Y + (DIR_Y * s + NRM_Y * o) * P, z * P, hw * P, hh * P, hz * P, rot);
+/** plain pixel-unit box in the rig frame (no blade-axis alignment). */
+function bbox(b: BoxBuilder, x: number, y: number, z: number, hw: number, hh: number, hz: number, rot = 0): void {
+  b.box(x * P, y * P, z * P, hw * P, hh * P, hz * P, rot);
+}
+
+/** box whose long axis runs from (s0,o0) to (s1,o1) (blade-axis coordinates), `len` padding added to the span. */
+function sseg(b: BoxBuilder, s0: number, o0: number, s1: number, o1: number, z: number, hw: number, hz: number, pad = 0): void {
+  const ds = s1 - s0;
+  const dO = o1 - o0;
+  const L = Math.hypot(ds, dO);
+  sbox(b, (s0 + s1) / 2, (o0 + o1) / 2, z, hw, L / 2 + pad, hz, -Math.atan2(dO, ds));
 }
 
 function hash1(n: number): number {
@@ -257,166 +287,477 @@ function hash1(n: number): number {
   return s - Math.floor(s);
 }
 
+function geo(b: BoxBuilder): THREE.BufferGeometry | undefined {
+  return b.build() ?? undefined;
+}
+
+// ---- 1: MECHA OVERLORD — armoured delta-chevron hull, glowing visor, scanning optic, hovering wing-pods, twin thrusters
+function buildRobotParts(): StyleParts {
+  const dark = new BoxBuilder();
+  const light = new BoxBuilder();
+  const tint = new BoxBuilder();
+  const hot = new BoxBuilder();
+  const bright = new BoxBuilder();
+  const gold = new BoxBuilder();
+  const rim = new BoxBuilder();
+  // stepped delta hull
+  for (let i = 0; i < 9; i++) {
+    const s = -5.6 + i * 1.95;
+    const hw = 5.4 * Math.pow(1 - i / 9, 0.85) + 0.7;
+    sbox(dark, s, 0, 0.45, hw, 1.05, 0.7);
+    sbox(light, s, 0, 1.0, Math.max(0.5, hw - 1.6), 0.8, 0.3);
+    if (i > 0) {
+      sbox(tint, s, hw - 0.15, 0.9, 0.34, 1.0, 0.55); // player-colour trim along both leading edges
+      sbox(tint, s, -hw + 0.15, 0.9, 0.34, 1.0, 0.55);
+    }
+    sbox(rim, s, 0, -1.0, hw + 1.0, 1.4, 0.5);
+  }
+  sbox(light, 2.0, 0, 1.55, 0.55, 5.0, 0.28); // titanium spine ridge
+  sbox(dark, 3.2, 0, 1.25, 2.5, 0.75, 0.35); // recessed visor frame
+  sbox(hot, 3.2, 0, 1.6, 2.05, 0.2, 0.22); // glowing cyber-HUD slit
+  sbox(hot, 3.9, -1.3, 1.5, 0.22, 0.26, 0.2); // HUD ticks
+  sbox(hot, 3.9, 1.3, 1.5, 0.22, 0.26, 0.2);
+  sbox(light, 10.4, 0, 0.8, 0.55, 1.2, 0.4); // nose spike
+  sbox(hot, 11.8, 0, 0.8, 0.28, 0.45, 0.3);
+  sbox(rim, 10.9, 0, -1.0, 1.4, 1.8, 0.5);
+  // rear thruster housings + flaming jets
+  for (const sg of [-1, 1]) {
+    sbox(dark, -7.2, sg * 2.4, 0.4, 0.95, 1.3, 0.85);
+    sbox(gold, -6.4, sg * 2.4, 1.05, 0.7, 0.3, 0.3);
+    sbox(bright, -8.9, sg * 2.4, 0.4, 0.55, 0.75, 0.6);
+    sbox(rim, -8.0, sg * 2.4, -1.0, 1.6, 2.0, 0.5);
+  }
+  // hovering wing-pod / rail-fin pair (anim B left, anim C right) + optic eye (anim A)
+  const podBody = (sg: number): BoxBuilder => {
+    const b = new BoxBuilder();
+    sbox(b, 0, 0, 0.5, 1.25, 2.9, 0.8);
+    sbox(b, 0.3, sg * 1.7, 0.45, 0.28, 3.8, 0.4); // rail fin
+    sbox(b, -2.9, 0, 0.4, 0.7, 0.5, 0.6);
+    return b;
+  };
+  const podGlow = (sg: number): BoxBuilder => {
+    const b = new BoxBuilder();
+    sbox(b, 0, -sg * 0.1, 1.25, 0.28, 2.3, 0.3);
+    sbox(b, 3.3, sg * 1.7, 0.45, 0.3, 0.3, 0.4);
+    return b;
+  };
+  const eye = new BoxBuilder();
+  sbox(eye, 0, 0, 1.8, 0.5, 0.5, 0.4);
+  const eyeGlow = new BoxBuilder();
+  sbox(eyeGlow, 0, 0, 1.8, 0.95, 0.12, 0.2);
+  return {
+    dark: geo(dark),
+    light: geo(light),
+    tint: geo(tint),
+    hot: geo(hot),
+    bright: geo(bright),
+    gold: geo(gold),
+    rimGeo: geo(rim),
+    animAGeo: geo(eye),
+    animAGeo2: geo(eyeGlow),
+    animBGeo: geo(podBody(-1)),
+    animBGeo2: geo(podGlow(-1)),
+    animCGeo: geo(podBody(1)),
+    animCGeo2: geo(podGlow(1)),
+    animRole: ['hot', 'dark', 'dark'],
+    animRole2: ['hot', 'hot', 'hot'],
+    animPos: [
+      [3.2, 0, 0],
+      [-1.6, -7.4, 0],
+      [-1.6, 7.4, 0],
+    ],
+  };
+}
+
+// ---- 2: SOLAR INFERNO — volcanic obsidian greatsword split open to a molten lava core, flame crest, orbiting embers
+function buildFlameParts(): StyleParts {
+  const dark = new BoxBuilder();
+  const tint = new BoxBuilder();
+  const hot = new BoxBuilder();
+  const bright = new BoxBuilder();
+  const glass = new BoxBuilder();
+  const rim = new BoxBuilder();
+  for (let i = 0; i < 10; i++) {
+    const s = -2.6 + i * 1.6;
+    const t = i / 9;
+    const hw = 2.5 * (1 - Math.pow(t, 2.1)) + 0.35;
+    const half = Math.max(0.3, hw * 0.5);
+    const jag = (hash1(i * 3.3) - 0.5) * 0.7;
+    const jag2 = (hash1(i * 5.9 + 1) - 0.5) * 0.7;
+    sbox(dark, s, -(0.62 + half) + jag * 0.4, 0.55, half, 0.95, 0.85); // cracked obsidian halves
+    sbox(dark, s, 0.62 + half + jag2 * 0.4, 0.55, half, 0.95, 0.85);
+    sbox(hot, s, 0, 0.3, 0.55, 0.98, 0.55); // lava core in the split spine
+    sbox(bright, s, 0, 0.72, 0.2, 0.9, 0.3); // white-gold seam
+    sbox(glass, s, 0, -0.9, hw + 1.5, 1.05, 0.5); // magma glass aura
+    sbox(rim, s, 0, -1.2, hw + 2.1, 1.1, 0.5);
+    if (i % 2 === 1) {
+      sbox(hot, s, -(0.62 + half * 1.2), 1.05, 0.3, 0.38, 0.3, 0.6); // glowing cracks across the obsidian
+      sbox(hot, s + 0.5, 0.62 + half * 1.1, 1.05, 0.3, 0.38, 0.3, -0.6);
+    }
+  }
+  sbox(hot, 12.9, 0, 0.4, 0.45, 0.9, 0.5); // blade point
+  sbox(bright, 13.1, 0, 0.8, 0.18, 0.6, 0.3);
+  sbox(rim, 12.6, 0, -1.2, 1.2, 1.4, 0.5);
+  // crossguard: winged volcanic spikes + player accent
+  sbox(dark, -3.6, 0, 0.6, 4.2, 0.7, 0.9);
+  sbox(dark, -3.6, 4.7, 0.6, 0.6, 1.4, 0.8, 0.5);
+  sbox(dark, -3.6, -4.7, 0.6, 0.6, 1.4, 0.8, -0.5);
+  sbox(tint, -3.6, 0, 1.4, 3.4, 0.25, 0.3);
+  sbox(rim, -3.6, 0, -1.2, 5.6, 1.5, 0.5);
+  // grip + lava pommel gem
+  sbox(dark, -6.5, 0, 0.4, 0.75, 2.2, 0.75);
+  sbox(tint, -6.5, 0, 1.0, 0.25, 1.7, 0.25);
+  sbox(hot, -8.9, 0, 0.6, 0.95, 0.85, 0.85);
+  sbox(rim, -7.6, 0, -1.2, 1.7, 2.8, 0.5);
+  // flame crest: pulsing tongues rising off the spine (animB), built around the guard
+  const crest = new BoxBuilder();
+  const crestTip = new BoxBuilder();
+  for (let k = 0; k < 7; k++) {
+    const h = 1.6 + hash1(k * 2.7) * 2.6;
+    const s = k * 1.8 - 1.4;
+    const o = (hash1(k * 4.1) - 0.5) * 1.5;
+    sbox(crest, s, o, 1.4 + h * 0.5, 0.5, 0.95, h * 0.5);
+    sbox(crestTip, s, o, 1.4 + h, 0.3, 0.55, 0.35);
+  }
+  // orbiting magma ember shards (animA)
+  const shards = new BoxBuilder();
+  const shardCores = new BoxBuilder();
+  for (let k = 0; k < 5; k++) {
+    const a = (k / 5) * Math.PI * 2;
+    const r = 5.2 + (k % 2) * 1.2;
+    bbox(shards, Math.cos(a) * r, Math.sin(a) * r * 0.9, 1.4, 0.55, 0.55, 0.55, a);
+    bbox(shardCores, Math.cos(a) * r, Math.sin(a) * r * 0.9, 1.4, 0.25, 0.25, 0.65, a);
+  }
+  return {
+    dark: geo(dark),
+    tint: geo(tint),
+    hot: geo(hot),
+    bright: geo(bright),
+    glass: geo(glass),
+    rimGeo: geo(rim),
+    animAGeo: geo(shards),
+    animAGeo2: geo(shardCores),
+    animBGeo: geo(crest),
+    animBGeo2: geo(crestTip),
+    animRole: ['hot', 'hot', 'dark'],
+    animRole2: ['bright', 'bright', 'dark'],
+    animPos: [
+      [4.5, 0, 0],
+      [0, 0, 0],
+      [0, 0, 0],
+    ],
+  };
+}
+
+// ---- 3: PRISM HYPER-LASER — white-ceramic rail gauntlet, levitating crystal prism in counter-rotating rings, pixel laser blade
+function buildLaserParts(): StyleParts {
+  const dark = new BoxBuilder();
+  const light = new BoxBuilder();
+  const tint = new BoxBuilder();
+  const hot = new BoxBuilder();
+  const bright = new BoxBuilder();
+  const glass = new BoxBuilder();
+  const rim = new BoxBuilder();
+  for (const sg of [-1, 1]) {
+    sbox(light, -3.5, sg * 1.95, 0.5, 0.85, 3.9, 0.65); // ceramic rails
+    sbox(dark, -3.5, sg * 1.95, 1.1, 0.45, 3.3, 0.25); // slate inlay
+    sbox(tint, -3.5, sg * 1.95, 1.45, 0.2, 3.0, 0.2); // player accent line
+    sbox(hot, -5.3, sg * 1.95, 1.7, 0.14, 0.9, 0.12); // LED
+    sbox(rim, -3.5, sg * 1.95, -1.0, 1.9, 4.8, 0.5);
+  }
+  sbox(dark, -6.2, 0, 0.5, 2.8, 0.6, 0.7); // cross braces
+  sbox(dark, -1.0, 0, 0.5, 2.8, 0.5, 0.7);
+  sbox(light, -8.2, 0, 0.5, 1.35, 1.2, 0.7); // grip block
+  sbox(tint, -8.2, 0, 1.2, 0.8, 0.3, 0.2);
+  sbox(light, 0.5, 0, 0.7, 2.7, 0.5, 0.9); // emitter collar
+  sbox(dark, 0.5, 0, 1.35, 1.9, 0.35, 0.4);
+  sbox(rim, 0.5, 0, -1.0, 3.8, 1.5, 0.5);
+  // razor pixel laser blade (hot core + glass halo + white core line) and diamond starburst tip
+  sbox(hot, 9.2, 0, 0.7, 0.3, 3.9, 0.3);
+  sbox(glass, 9.2, 0, 0.7, 0.95, 4.0, 0.75);
+  sbox(bright, 9.2, 0, 0.7, 0.12, 4.0, 0.4);
+  sbox(bright, 13.4, 0, 0.7, 0.6, 0.6, 0.6, Math.PI / 4);
+  sbox(bright, 13.4, 0, 0.7, 0.12, 1.5, 0.2);
+  sbox(bright, 13.4, 0, 0.7, 1.5, 0.12, 0.2);
+  sbox(glass, 13.4, 0, 0.7, 1.15, 1.15, 0.9, Math.PI / 4);
+  sbox(rim, 9.2, 0, -1.0, 1.3, 5.2, 0.5);
+  // crystal prism (animA): stacked tumbling diamond
+  const prism = new BoxBuilder();
+  const prismCore = new BoxBuilder();
+  bbox(prism, 0, 0, 0, 1.15, 1.15, 1.3, Math.PI / 4);
+  bbox(prism, 0, 0, 0, 0.7, 0.7, 1.9, 0);
+  bbox(prismCore, 0, 0, 0, 0.5, 0.5, 0.65, Math.PI / 4);
+  // holographic focusing rings (animB / animC): pixel ring perpendicular to the blade axis
+  const ringA = new BoxBuilder();
+  const ringB = new BoxBuilder();
+  const ringBoxes = (b: BoxBuilder, n: number, R: number, hs: number): void => {
+    for (let k = 0; k < n; k++) {
+      const a = (k / n) * Math.PI * 2;
+      const c = Math.cos(a) * R;
+      b.box(NRM_X * c * P, NRM_Y * c * P, Math.sin(a) * R * P, hs * P, hs * P, hs * P, LEAN);
+    }
+  };
+  ringBoxes(ringA, 14, 3.7, 0.42);
+  ringBoxes(ringB, 9, 2.6, 0.34);
+  const ringAGlow = new BoxBuilder();
+  ringBoxes(ringAGlow, 5, 3.7, 0.7);
+  return {
+    dark: geo(dark),
+    light: geo(light),
+    tint: geo(tint),
+    hot: geo(hot),
+    bright: geo(bright),
+    glass: geo(glass),
+    rimGeo: geo(rim),
+    animAGeo: geo(prism),
+    animAGeo2: geo(prismCore),
+    animBGeo: geo(ringA),
+    animBGeo2: geo(ringAGlow),
+    animCGeo: geo(ringB),
+    animRole: ['glass', 'glass', 'hot'],
+    animRole2: ['bright', 'bright', 'hot'],
+    animPos: [
+      [3.4, 0, 0.5],
+      [3.4, 0, 0.5],
+      [3.4, 0, 0.5],
+    ],
+  };
+}
+
+/** jagged stepped 3D lightning chain between two rig-frame points (pixel units), z jittered for depth. */
+function arcChain(
+  ab: BoxBuilder,
+  x0: number,
+  y0: number,
+  z0: number,
+  x1: number,
+  y1: number,
+  z1: number,
+  seed: number,
+  segs: number,
+  amp: number
+): void {
+  let px = x0;
+  let py = y0;
+  let pz = z0;
+  const lx = x1 - x0;
+  const ly = y1 - y0;
+  const ll = Math.hypot(lx, ly) || 1;
+  const nxp = -ly / ll;
+  const nyp = lx / ll;
+  for (let i = 1; i <= segs; i++) {
+    const t = i / segs;
+    const j = i === segs ? 0 : (hash1(seed + i * 3.7) - 0.5) * 2 * amp;
+    const jz = i === segs ? 0 : (hash1(seed + i * 5.1) - 0.5) * 1.6;
+    const qx = x0 + lx * t + nxp * j;
+    const qy = y0 + ly * t + nyp * j;
+    const qz = z0 + (z1 - z0) * t + jz;
+    const sx = qx - px;
+    const sy = qy - py;
+    const sl = Math.hypot(sx, sy) || 1e-3;
+    ab.box(((px + qx) / 2) * P, ((py + qy) / 2) * P, ((pz + qz) / 2) * P, (sl / 2) * 1.08 * P, 0.2 * P, 0.24 * P, Math.atan2(sy, sx));
+    ab.box(qx * P, qy * P, qz * P, 0.3 * P, 0.3 * P, 0.3 * P, 0); // crisp elbow pixel
+    px = qx;
+    py = qy;
+    pz = qz;
+  }
+}
+
+// ---- 4: THUNDER VOLT — jagged Z-shaped pixel thunderbolt blade, Tesla coils, floating capacitor orbs, strobing arc cages
+function buildElectricParts(): StyleParts {
+  const dark = new BoxBuilder();
+  const gold = new BoxBuilder();
+  const hot = new BoxBuilder();
+  const bright = new BoxBuilder();
+  const tint = new BoxBuilder();
+  const rim = new BoxBuilder();
+  const pts: readonly (readonly [number, number])[] = [
+    [-7.5, 0],
+    [-3.4, 2.4],
+    [0.8, -2.4],
+    [4.8, 2.2],
+    [8.8, -1.6],
+    [12.4, 0.2],
+  ];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [s0, o0] = pts[i];
+    const [s1, o1] = pts[i + 1];
+    sseg(dark, s0, o0, s1, o1, 0.5, 1.2, 0.9, 0.7); // storm-navy insulator armour
+    sseg(hot, s0, o0, s1, o1, 1.2, 0.46, 0.5, 0.55); // blazing blue-white core
+    sseg(tint, s0, o0, s1, o1, 1.7, 0.16, 0.2, 0.2); // player accent filament
+    sseg(rim, s0, o0, s1, o1, -1.0, 2.3, 0.5, 1.3);
+    for (const t of [0.28, 0.55, 0.82]) {
+      // copper-gold induction coil bands wrapped round the bolt
+      const cs = s0 + (s1 - s0) * t;
+      const co = o0 + (o1 - o0) * t;
+      sbox(gold, cs, co, 0.85, 1.65, 0.26, 1.05, -Math.atan2(o1 - o0, s1 - s0));
+    }
+    sbox(bright, s1, o1, 1.4, 0.55, 0.55, 0.55, Math.PI / 4); // elbow node
+  }
+  sbox(hot, 13.0, 0.25, 1.0, 0.4, 1.3, 0.4); // spark prongs at the tip
+  sbox(hot, 12.1, 1.1, 1.0, 0.28, 0.9, 0.3, -0.6);
+  sbox(hot, 12.1, -0.7, 1.0, 0.28, 0.9, 0.3, 0.6);
+  sbox(bright, 14.0, 0.3, 1.2, 0.3, 0.3, 0.3, Math.PI / 4);
+  sbox(dark, -8.7, 0, 0.5, 1.0, 1.0, 0.9); // pommel insulator
+  sbox(gold, -8.7, 0, 1.2, 0.6, 0.4, 0.4);
+  // floating Tesla capacitor orbs (anim A left, anim B right)
+  const orbBody = new BoxBuilder();
+  const orbHalo = new BoxBuilder();
+  bbox(orbBody, 0, 0, 0, 0.85, 0.85, 0.85, Math.PI / 4);
+  bbox(orbBody, 0, 0, 0, 0.5, 0.5, 1.15, 0);
+  bbox(orbHalo, 0, 0, 0, 1.55, 1.55, 1.2, Math.PI / 4);
+  // 5 strobing jagged lightning arc cages
+  const orbL: [number, number] = [DIR_X * -1.5 + NRM_X * -5.8, DIR_Y * -1.5 + NRM_Y * -5.8];
+  const orbR: [number, number] = [DIR_X * -1.5 + NRM_X * 5.8, DIR_Y * -1.5 + NRM_Y * 5.8];
+  const at = (s: number, o: number): [number, number] => [DIR_X * s + NRM_X * o, DIR_Y * s + NRM_Y * o];
+  const p1 = at(-3.4, 2.4);
+  const p2 = at(0.8, -2.4);
+  const p3 = at(4.8, 2.2);
+  const tip = at(12.8, 0.2);
+  const links: readonly (readonly (readonly [readonly [number, number], readonly [number, number]])[])[] = [
+    [[orbL, p1], [orbR, p2]],
+    [[orbL, orbR], [p2, p3]],
+    [[tip, orbL], [tip, orbR]],
+    [[p1, p3], [orbR, p3]],
+    [[orbL, tip], [orbR, p1]],
+  ];
+  const arcs: THREE.BufferGeometry[] = [];
+  for (let v = 0; v < links.length; v++) {
+    const ab = new BoxBuilder();
+    for (let l = 0; l < links[v].length; l++) {
+      const [a, b] = links[v][l];
+      arcChain(ab, a[0], a[1], 1.6, b[0], b[1], 1.6, v * 11.3 + l * 3.9 + 1, 8, 1.8);
+    }
+    const g = ab.build();
+    if (g) arcs.push(g);
+  }
+  return {
+    dark: geo(dark),
+    gold: geo(gold),
+    hot: geo(hot),
+    bright: geo(bright),
+    tint: geo(tint),
+    rimGeo: geo(rim),
+    animAGeo: geo(orbBody),
+    animAGeo2: geo(orbHalo),
+    animBGeo: geo(orbBody),
+    animBGeo2: geo(orbHalo),
+    animRole: ['hot', 'hot', 'dark'],
+    animRole2: ['glass', 'glass', 'dark'],
+    animPos: [
+      [-1.5, -5.8, 0.6],
+      [-1.5, 5.8, 0.6],
+      [0, 0, 0],
+    ],
+    arcs,
+  };
+}
+
+/** blade centre-line offset o(s) of the katana's gentle curve (pixel units). */
+function katanaCurve(s: number): number {
+  const k = Math.max(0, s - 2.4);
+  return 0.03 * k * k;
+}
+
+// ---- 5: RONIN KATANA — curved stepped voxel blade, wavy hamon, gold pommel / octagonal tsuba, floating sakura petals
+function buildKatanaParts(): StyleParts {
+  const dark = new BoxBuilder();
+  const light = new BoxBuilder();
+  const tint = new BoxBuilder();
+  const hot = new BoxBuilder();
+  const bright = new BoxBuilder();
+  const gold = new BoxBuilder();
+  const rim = new BoxBuilder();
+  // curved blade: stepped segments following o(s)
+  const n = 8;
+  const s0 = 2.4;
+  const seg = 1.4;
+  for (let i = 0; i < n; i++) {
+    const s = s0 + i * seg + seg * 0.5;
+    const o = katanaCurve(s);
+    const ang = -Math.atan(0.06 * Math.max(0, s - 2.4));
+    const hw = Math.max(0.35, 0.98 - i * 0.05);
+    const hh = seg * 0.58;
+    sbox(dark, s, o - hw * 0.55, 0.55, hw * 0.42, hh, 0.45, ang); // dark steel spine
+    sbox(light, s, o, 0.8, hw * 0.5, hh, 0.38, ang); // mirror-silver flat
+    sbox(hot, s, o + hw * 0.62 + 0.2 * Math.sin(i * 1.9), 0.72, 0.2, hh, 0.42, ang); // wavy crimson hamon edge
+    sbox(rim, s, o, -1.0, hw + 1.0, hh + 0.2, 0.5, ang);
+  }
+  const tipS = s0 + n * seg + 0.6;
+  sbox(light, tipS, katanaCurve(tipS) + 0.2, 0.8, 0.5, 0.9, 0.38, -0.38); // kissaki
+  sbox(hot, tipS + 0.9, katanaCurve(tipS) + 0.62, 0.72, 0.2, 0.55, 0.4, -0.45);
+  sbox(bright, tipS + 1.2, katanaCurve(tipS) + 0.5, 0.9, 0.16, 0.2, 0.2, -0.45);
+  sbox(rim, tipS + 0.4, katanaCurve(tipS) + 0.3, -1.0, 1.4, 1.7, 0.5, -0.4);
+  // habaki + octagonal glowing tsuba
+  sbox(gold, 2.4, 0, 0.7, 0.85, 0.55, 0.75);
+  sbox(dark, 1.4, 0, 0.7, 3.1, 0.55, 1.0);
+  sbox(dark, 1.4, 3.1, 0.7, 0.55, 0.9, 1.0, 0.0);
+  sbox(dark, 1.4, -3.1, 0.7, 0.55, 0.9, 1.0, 0.0);
+  sbox(tint, 1.4, 3.6, 0.9, 0.35, 0.8, 1.1, 0.4);
+  sbox(tint, 1.4, -3.6, 0.9, 0.35, 0.8, 1.1, -0.4);
+  sbox(tint, 1.4, 0, 1.55, 2.4, 0.2, 0.3);
+  sbox(gold, 1.4, 1.5, 1.6, 0.3, 0.3, 0.35);
+  sbox(gold, 1.4, -1.5, 1.6, 0.3, 0.3, 0.35);
+  sbox(rim, 1.4, 0, -1.0, 5.0, 1.8, 0.5);
+  // diamond-wrapped indigo tsuka + gold kashira pommel
+  sbox(dark, -3.0, 0, 0.55, 0.9, 4.3, 0.8);
+  for (let k = 0; k < 6; k++) {
+    sbox(tint, -6.2 + k * 1.3, 0, 1.1, 0.55, 0.55, 0.28, Math.PI / 4);
+    sbox(light, -6.2 + k * 1.3, 0, 1.0, 0.18, 0.18, 0.3, Math.PI / 4);
+  }
+  sbox(gold, -7.7, 0, 0.6, 1.15, 0.75, 0.9);
+  sbox(hot, -8.5, 0, 0.9, 0.35, 0.35, 0.5, Math.PI / 4);
+  sbox(rim, -3.5, 0, -1.0, 1.9, 5.3, 0.5);
+  // travelling glint (animated along the blade)
+  sbox(bright, 0, 0, 1.15, 0.45, 0.9, 0.4);
+  // floating sakura petals orbiting the blade (animA clockwise, animB counter-clockwise)
+  const petalsA = new BoxBuilder();
+  const petalsB = new BoxBuilder();
+  for (let k = 0; k < 6; k++) {
+    const a = (k / 6) * Math.PI * 2;
+    bbox(petalsA, Math.cos(a) * 5.2, Math.sin(a) * 4.6, 1.4 + (k % 2) * 0.7, 0.65, 0.35, 0.16, a + 1.0);
+  }
+  for (let k = 0; k < 4; k++) {
+    const a = (k / 4) * Math.PI * 2 + 0.6;
+    bbox(petalsB, Math.cos(a) * 3.4, Math.sin(a) * 3.0, 1.2 + (k % 2) * 0.6, 0.5, 0.28, 0.14, a - 0.7);
+  }
+  return {
+    dark: geo(dark),
+    light: geo(light),
+    tint: geo(tint),
+    hot: geo(hot),
+    bright: geo(bright),
+    gold: geo(gold),
+    rimGeo: geo(rim),
+    animAGeo: geo(petalsA),
+    animBGeo: geo(petalsB),
+    animRole: ['glass', 'glass', 'dark'],
+    animRole2: ['dark', 'dark', 'dark'],
+    animPos: [
+      [7.4, 0.9, 0],
+      [7.4, 0.9, 0],
+      [0, 0, 0],
+    ],
+  };
+}
+
 function buildStyleGeos(): StyleParts[] {
   const out: StyleParts[] = [];
   for (let i = 0; i < STYLE_COUNT; i++) out.push({});
-
-  // ---- 1: ROBOT — armoured visor, antenna, shoulder plates, twin thruster vents
-  {
-    const dark = new BoxBuilder();
-    const light = new BoxBuilder();
-    const hot = new BoxBuilder();
-    const bright = new BoxBuilder();
-    pbox(dark, 3.3, 6.0, 1.15, 2.15, 0.95, 0.5); // visor housing
-    pbox(hot, 3.3, 6.0, 1.6, 1.8, 0.22, 0.25); // glowing visor slit
-    pbox(light, 2.4, 4.55, 1.0, 1.0, 0.33, 0.45); // brow plate
-    pbox(light, 4.1, 7.65, 1.0, 1.4, 0.3, 0.45); // chin plate
-    tbox(dark, 1.8, 0, 0.8, 0.28, 1.3, 0.3); // antenna mast
-    tbox(hot, 3.5, 0, 0.8, 0.5, 0.5, 0.5); // antenna bulb
-    pbox(dark, 8.7, 9.45, 0.7, 1.2, 0.52, 0.6); // shoulder plate
-    pbox(light, 8.7, 8.9, 0.8, 1.05, 0.14, 0.5);
-    pbox(dark, 6.7, 16.7, 0.4, 0.58, 0.55, 0.65); // vent housings
-    pbox(dark, 8.3, 16.7, 0.4, 0.58, 0.55, 0.65);
-    pbox(bright, 6.7, 17.55, 0.4, 0.36, 0.36, 0.42); // thruster flames
-    pbox(bright, 8.3, 17.55, 0.4, 0.36, 0.36, 0.42);
-    out[1] = { dark: dark.build() ?? undefined, light: light.build() ?? undefined, hot: hot.build() ?? undefined, bright: bright.build() ?? undefined };
-  }
-
-  // ---- 2: FLAME — jagged ember edge + permanent magma back-glow
-  {
-    const hot = new BoxBuilder();
-    const glass = new BoxBuilder();
-    for (let r = 0; r <= 9; r++) pbox(glass, (r - 0.8 + r + 2.8) / 2, r + 0.5, -1.0, (r + 2.8 - (r - 0.8)) / 2, 0.66, 0.35);
-    // spikes along the left edge
-    for (let k = 0; k < 6; k++) {
-      const len = 1.0 + (k % 3) * 0.55;
-      pbox(hot, -0.25 - len * 0.5, 1.2 + k * 1.75, 0.3, len * 0.5, 0.3, 0.5);
-    }
-    // spikes along the hypotenuse (outward = rig +x,+y => image +x,-y)
-    for (let r = 1; r <= 9; r += 2) {
-      const len = 1.1 + ((r * 7) % 3) * 0.5;
-      const bx = r + 1;
-      const by = r + 0.5;
-      pbox(hot, bx + 0.7071 * len * 0.5, by - 0.7071 * len * 0.5, 0.3, 0.3, len * 0.5, 0.5, -Math.PI / 4);
-    }
-    // ember specks floating off the tip
-    tbox(hot, 2.0, 0.4, 0.6, 0.35, 0.35, 0.35, 0.3);
-    tbox(hot, 3.2, -0.5, 0.6, 0.25, 0.25, 0.25, 0.7);
-    tbox(hot, 4.1, 0.2, 0.6, 0.2, 0.2, 0.2, 0.2);
-    out[2] = { hot: hot.build() ?? undefined, glass: glass.build() ?? undefined };
-  }
-
-  // ---- 3: LASER — translucent prism emitter core + tip laser spire
-  {
-    const dark = new BoxBuilder();
-    const hot = new BoxBuilder();
-    const glass = new BoxBuilder();
-    tbox(dark, 0.0, 0, 0.7, 1.15, 0.55, 0.7); // emitter collar
-    tbox(glass, 1.5, 0, 1.0, 1.15, 1.15, 1.25, LEAN + Math.PI / 4); // outer prism
-    tbox(glass, 1.5, 0, 1.0, 0.7, 0.7, 1.5, LEAN); // inner prism (counter-orientation)
-    tbox(hot, 1.5, 0, 1.0, 0.6, 0.6, 0.6, LEAN + Math.PI / 4); // intense emitter core
-    tbox(hot, 7.8, 0, 1.0, 0.3, 5.0, 0.3); // focused beam spire
-    tbox(glass, 7.8, 0, 1.0, 0.85, 5.1, 0.7); // spire halo
-    tbox(hot, 13.2, 0, 1.0, 0.55, 0.55, 0.55, LEAN + Math.PI / 4); // spire flare
-    tbox(glass, 13.2, 0, 1.0, 1.1, 1.1, 1.1, LEAN + Math.PI / 4);
-    out[3] = { dark: dark.build() ?? undefined, hot: hot.build() ?? undefined, glass: glass.build() ?? undefined };
-  }
-
-  // ---- 4: ELECTRIC — twin Tesla prongs + crackling arcs (3 flicker variants)
-  {
-    const dark = new BoxBuilder();
-    const hot = new BoxBuilder();
-    const tint = new BoxBuilder();
-    tbox(dark, 0.6, 0, 0.7, 1.0, 0.75, 0.7); // insulator base
-    const spread = 0.34;
-    const reach = 7.4;
-    const ends: [number, number][] = [];
-    for (const sgn of [-1, 1]) {
-      const a = LEAN + sgn * spread;
-      const dx = -Math.sin(a);
-      const dy = Math.cos(a);
-      const cxp = TIP_X + dx * reach * 0.5 * P;
-      const cyp = TIP_Y + dy * reach * 0.5 * P;
-      hot.box(cxp, cyp, 0.9 * P, 0.3 * P, reach * 0.5 * P, 0.3 * P, a); // prong rod
-      for (let k = 1; k <= 3; k++) {
-        tint.box(TIP_X + dx * k * 1.8 * P, TIP_Y + dy * k * 1.8 * P, 0.9 * P, 0.65 * P, 0.22 * P, 0.5 * P, a); // coils
-      }
-      const ex = TIP_X + dx * (reach + 0.4) * P;
-      const ey = TIP_Y + dy * (reach + 0.4) * P;
-      hot.box(ex, ey, 0.9 * P, 0.55 * P, 0.55 * P, 0.55 * P, a + Math.PI / 4); // tesla orb
-      ends.push([ex, ey]);
-    }
-    const arcs: THREE.BufferGeometry[] = [];
-    const bodyPts: [number, number][] = [
-      [mx(2.0), my(4.5)],
-      [mx(4.5), my(7.0)],
-    ];
-    for (let v = 0; v < 3; v++) {
-      const ab = new BoxBuilder();
-      const chain = (x0: number, y0: number, x1: number, y1: number, seed: number, segs: number, amp: number): void => {
-        let px = x0;
-        let py = y0;
-        const lx = x1 - x0;
-        const ly = y1 - y0;
-        const ll = Math.hypot(lx, ly) || 1;
-        const nxp = -ly / ll;
-        const nyp = lx / ll;
-        for (let i = 1; i <= segs; i++) {
-          const t = i / segs;
-          const j = i === segs ? 0 : (hash1(seed + i * 3.7) - 0.5) * 2 * amp * P;
-          const qx = x0 + lx * t + nxp * j;
-          const qy = y0 + ly * t + nyp * j;
-          const sx = qx - px;
-          const sy = qy - py;
-          const sl = Math.hypot(sx, sy) || 1e-4;
-          ab.box((px + qx) / 2, (py + qy) / 2, 1.25 * P, (sl / 2) * 1.05, 0.2 * P, 0.22 * P, Math.atan2(sy, sx));
-          px = qx;
-          py = qy;
-        }
-      };
-      chain(ends[0][0], ends[0][1], ends[1][0], ends[1][1], v * 11.3 + 1, 8, 1.7);
-      chain(ends[0][0], ends[0][1], bodyPts[0][0], bodyPts[0][1], v * 7.9 + 5, 6, 1.3);
-      chain(ends[1][0], ends[1][1], bodyPts[1][0], bodyPts[1][1], v * 5.3 + 9, 6, 1.3);
-      const g = ab.build();
-      if (g) arcs.push(g);
-    }
-    out[4] = { dark: dark.build() ?? undefined, hot: hot.build() ?? undefined, tint: tint.build() ?? undefined, arcs };
-  }
-
-  // ---- 5: KATANA — razor cyber-blade + glowing tsuba guard
-  {
-    const dark = new BoxBuilder();
-    const light = new BoxBuilder();
-    const hot = new BoxBuilder();
-    const bright = new BoxBuilder();
-    const len = 13.0;
-    const s0 = 2.4;
-    tbox(light, s0 + len * 0.5, 0, 0.55, 0.62, len * 0.5, 0.3); // blade body
-    tbox(dark, s0 + len * 0.5, -0.5, 0.5, 0.17, len * 0.5, 0.36); // spine
-    tbox(hot, s0 + len * 0.5, 0.58, 0.55, 0.14, len * 0.5, 0.34); // glowing razor edge
-    tbox(light, s0 + len + 0.9, 0.12, 0.55, 0.56, 0.95, 0.3, LEAN - 0.22); // kissaki point
-    tbox(hot, s0 + len + 1.6, 0.34, 0.55, 0.16, 0.5, 0.34, LEAN - 0.22);
-    tbox(dark, 1.4, 0, 0.8, 2.2, 0.42, 0.85); // tsuba guard
-    tbox(hot, 1.4, 2.0, 0.9, 0.42, 0.5, 0.95);
-    tbox(hot, 1.4, -2.0, 0.9, 0.42, 0.5, 0.95);
-    tbox(light, 1.4, 0, 1.2, 0.55, 0.22, 0.45);
-    tbox(dark, 0.4, 0, 0.7, 0.7, 0.55, 0.65); // habaki collar
-    tbox(bright, 0, 0, 0.9, 0.5, 0.9, 0.42); // travelling glint (animated along the blade)
-    out[5] = {
-      dark: dark.build() ?? undefined,
-      light: light.build() ?? undefined,
-      hot: hot.build() ?? undefined,
-      bright: bright.build() ?? undefined,
-    };
-  }
-
+  out[1] = buildRobotParts();
+  out[2] = buildFlameParts();
+  out[3] = buildLaserParts();
+  out[4] = buildElectricParts();
+  out[5] = buildKatanaParts();
   return out;
 }
 
 /** hot colour per style (static base; animateStyle modulates it) */
-const STYLE_HOT: readonly number[] = [0xffffff, 0x38bdf8, 0xff6b00, 0xff2a85, 0xfacc15, 0xc084fc];
+const STYLE_HOT: readonly number[] = [0xffffff, 0x38bdf8, 0xff6b00, 0xff2a85, 0x38e8ff, 0xff2a55];
 /** how much taller than a plain cursor the silhouette gets (nameplate lift, world units before avatar scale) */
-const STYLE_PLATE_LIFT: readonly number[] = [0, 0.2, 0.2, 0.75, 0.68, 0.9];
+const STYLE_PLATE_LIFT: readonly number[] = [0, 0.34, 0.5, 0.68, 0.52, 0.66];
+/** flame-aura intensity multiplier per style (flames are the Flame style's identity; muted elsewhere) */
+const STYLE_AURA_MUL: readonly number[] = [1, 0.7, 1.15, 0.7, 0.45, 0.75];
 
 // ---------------------------------------------------------------------------
 // Colour helpers
@@ -588,6 +929,14 @@ export function disposeCursorGeometries(): void {
       s.hot?.dispose();
       s.bright?.dispose();
       s.glass?.dispose();
+      s.gold?.dispose();
+      s.rimGeo?.dispose();
+      s.animAGeo?.dispose();
+      s.animBGeo?.dispose();
+      s.animCGeo?.dispose();
+      s.animAGeo2?.dispose();
+      s.animBGeo2?.dispose();
+      s.animCGeo2?.dispose();
       if (s.arcs) for (const a of s.arcs) a.dispose();
     }
     sharedStyles = null;
@@ -663,6 +1012,7 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
   // cosmetic style materials
   const darkMat = mk(0x1c2438);
   const lightMat = mk(0xdbe4f2);
+  const goldMat = mk(0xf2c14e);
   const hotMat = mk(STYLE_HOT[1]);
   const brightMat = mk(0xffffff);
   const glassMat = mkGlass(STYLE_HOT[3], 0.4);
@@ -672,6 +1022,7 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
 
   const root = new THREE.Group();
   const stems: THREE.Group[] = [];
+  const baseGroups: THREE.Group[] = [];
   const meshes: THREE.Mesh[] = [];
 
   sharedSegments.forEach((seg, i) => {
@@ -700,6 +1051,7 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
       g.add(rim);
     }
     root.add(g);
+    baseGroups.push(g);
     if (i > 0) stems.push(g);
   });
 
@@ -725,31 +1077,70 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
   chargeGroup.visible = false;
   root.add(chargeGroup);
 
-  // cosmetic style groups (all pre-built; setStyle only toggles visibility)
-  const roleMat: Record<'dark' | 'light' | 'tint' | 'hot' | 'bright' | 'glass', THREE.MeshBasicMaterial> = {
+  // cosmetic style groups (all pre-built; setStyle only toggles visibility). Styles 1..5 FULLY replace the Classic arrow.
+  const roleMat: Record<Role, THREE.MeshBasicMaterial> = {
     dark: darkMat,
     light: lightMat,
     tint: neoMat,
     hot: hotMat,
     bright: brightMat,
     glass: glassMat,
+    gold: goldMat,
   };
-  const roleOrder = { dark: 1, light: 2, tint: 2, hot: 3, bright: 3, glass: 5 } as const;
+  const roleOrder: Record<Role, number> = { dark: 1, light: 2, tint: 2, hot: 3, bright: 3, glass: 5, gold: 2 };
   const styleGroups: (THREE.Group | null)[] = [null];
   const brightMeshes: (THREE.Mesh | null)[] = [null];
+  const animGroups: (THREE.Group | null)[][] = [[null, null, null]];
   const arcMeshes: THREE.Mesh[] = [];
+  const posOf = (s: number, o: number, z: number, out: THREE.Vector3): THREE.Vector3 =>
+    out.set((DIR_X * s + NRM_X * o) * P, (DIR_Y * s + NRM_Y * o) * P, z * P);
   for (let s = 1; s < STYLE_COUNT; s++) {
     const parts = sharedStyles[s];
     const g = new THREE.Group();
     let bm: THREE.Mesh | null = null;
-    for (const role of ['dark', 'light', 'tint', 'hot', 'bright', 'glass'] as const) {
-      const geo = parts[role];
-      if (!geo) continue;
-      const m = new THREE.Mesh(geo, roleMat[role]);
+    for (const role of ROLES) {
+      const geoR = parts[role];
+      if (!geoR) continue;
+      const m = new THREE.Mesh(geoR, roleMat[role]);
       m.renderOrder = roleOrder[role];
       meshes.push(m);
       g.add(m);
       if (role === 'bright') bm = m;
+    }
+    if (!isViewmodel && parts.rimGeo) {
+      // additive neon rim silhouette in the server-assigned player colour: enemies stay visible in 3D space
+      const rm = new THREE.Mesh(parts.rimGeo, rimMat);
+      rm.renderOrder = 4;
+      meshes.push(rm);
+      g.add(rm);
+    }
+    const ag: (THREE.Group | null)[] = [null, null, null];
+    const primary = [parts.animAGeo, parts.animBGeo, parts.animCGeo];
+    const secondary = [parts.animAGeo2, parts.animBGeo2, parts.animCGeo2];
+    for (let k = 0; k < 3; k++) {
+      const p1 = primary[k];
+      const p2 = secondary[k];
+      if (!p1 && !p2) continue;
+      const ng = new THREE.Group();
+      const ap = parts.animPos?.[k] ?? [0, 0, 0];
+      posOf(ap[0], ap[1], ap[2], ng.position);
+      ng.userData.bx = ng.position.x;
+      ng.userData.by = ng.position.y;
+      ng.userData.bz = ng.position.z;
+      if (p1 && parts.animRole) {
+        const m = new THREE.Mesh(p1, roleMat[parts.animRole[k]]);
+        m.renderOrder = roleOrder[parts.animRole[k]];
+        meshes.push(m);
+        ng.add(m);
+      }
+      if (p2 && parts.animRole2) {
+        const m = new THREE.Mesh(p2, roleMat[parts.animRole2[k]]);
+        m.renderOrder = roleOrder[parts.animRole2[k]] + 1;
+        meshes.push(m);
+        ng.add(m);
+      }
+      g.add(ng);
+      ag[k] = ng;
     }
     if (parts.arcs) {
       for (const a of parts.arcs) {
@@ -765,6 +1156,7 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
     root.add(g);
     styleGroups.push(g);
     brightMeshes.push(bm);
+    animGroups.push(ag);
   }
 
   if (isViewmodel) {
@@ -772,6 +1164,8 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
       m.layers.set(1);
       m.frustumCulled = false;
     }
+  } else {
+    for (const m of meshes) m.frustumCulled = false;
   }
 
   let flashAmt = 0;
@@ -801,54 +1195,148 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
   };
   apply();
 
+  /** places an animated sub-group relative to its rest position (pixel units along the blade axis / depth). */
+  const nudge = (g: THREE.Group | null, ds: number, dO: number, dz: number): void => {
+    if (!g) return;
+    g.position.set(
+      (g.userData.bx as number) + (DIR_X * ds + NRM_X * dO) * P,
+      (g.userData.by as number) + (DIR_Y * ds + NRM_Y * dO) * P,
+      (g.userData.bz as number) + dz * P
+    );
+  };
+
   let lastNow = 0;
   const animateStyle = (nowSec: number): void => {
     lastNow = nowSec;
+    const t = nowSec;
+    const ag = animGroups[style] ?? animGroups[0];
+    // base material colours per style (re-set every frame so void / hit-flash overrides always compose cleanly)
     switch (style) {
       case 1: {
-        hotMat.color.setHex(0x38bdf8).lerp(WHITE, 0.2 + 0.2 * Math.sin(nowSec * 5.5));
-        const fl = 0.5 + 0.5 * Math.sin(nowSec * 43);
-        brightMat.color.copy(scA.setHex(0xff7a1a)).lerp(scB.setHex(0xfff0b0), fl).multiplyScalar(1.2);
+        // MECHA OVERLORD: gunmetal-titanium hull, deep cyan cyber-HUD, amber-white jets
+        darkMat.color.setHex(0x232b3b);
+        lightMat.color.setHex(0xaab8cc);
+        goldMat.color.setHex(0xffb347);
+        hotMat.color.setHex(0x1fe6ff).lerp(WHITE, 0.18 + 0.18 * Math.sin(t * 5.5));
+        const fl = 0.5 + 0.5 * Math.sin(t * 43);
+        brightMat.color.copy(scA.setHex(0xff7a1a)).lerp(scB.setHex(0xfff0b0), fl).multiplyScalar(1.25);
         const bm = brightMeshes[1];
-        if (bm) bm.visible = Math.sin(nowSec * 61) > -0.75;
+        if (bm) bm.visible = Math.sin(t * 61) > -0.75;
+        // optic eye scans the visor; wing-pods hover in anti-phase
+        nudge(ag[0], 0, Math.sin(t * 2.6) * 1.7, 0.3 + Math.sin(t * 5) * 0.1);
+        nudge(ag[1], Math.sin(t * 1.9) * 0.9, 0, 0.5 + Math.sin(t * 2.3) * 0.9);
+        nudge(ag[2], Math.sin(t * 1.9 + Math.PI) * 0.9, 0, 0.5 + Math.sin(t * 2.3 + Math.PI) * 0.9);
+        if (ag[1]) ag[1].rotation.z = Math.sin(t * 1.7) * 0.08;
+        if (ag[2]) ag[2].rotation.z = -Math.sin(t * 1.7) * 0.08;
         break;
       }
       case 2: {
-        const k = 0.5 + 0.5 * Math.sin(nowSec * 13);
-        hotMat.color.copy(scA.setHex(0xff4d00)).lerp(scB.setHex(0xffd23a), k).multiplyScalar(1.15);
-        glassMat.color.copy(scA.setHex(0xff3a00)).lerp(scB.setHex(0xff9a1a), 0.5 + 0.5 * Math.sin(nowSec * 7.3));
-        glassMat.opacity = 0.34 + 0.16 * Math.sin(nowSec * 9.1);
+        // SOLAR INFERNO: volcanic obsidian + roaring lava
+        darkMat.color.setHex(0x1b0b12);
+        lightMat.color.setHex(0xffd9a0);
+        const k = 0.5 + 0.5 * Math.sin(t * 13);
+        hotMat.color.copy(scA.setHex(0xff4d00)).lerp(scB.setHex(0xffd23a), k).multiplyScalar(1.2);
+        brightMat.color.copy(scA.setHex(0xfff3c4)).lerp(WHITE, 0.5 + 0.5 * Math.sin(t * 9)).multiplyScalar(1.15);
+        glassMat.color.copy(scA.setHex(0xff3a00)).lerp(scB.setHex(0xff9a1a), 0.5 + 0.5 * Math.sin(t * 7.3));
+        glassMat.opacity = 0.34 + 0.16 * Math.sin(t * 9.1);
+        const crest = ag[1];
+        if (crest) {
+          // pulsing flame-crest tongues
+          const pulse = 0.78 + 0.34 * Math.sin(t * 11) + 0.12 * Math.sin(t * 23.7);
+          crest.scale.set(1, 0.92 + 0.12 * Math.sin(t * 17), pulse);
+          crest.rotation.z = Math.sin(t * 6) * 0.03;
+        }
+        const emb = ag[0];
+        if (emb) {
+          emb.rotation.z = t * 2.3;
+          emb.position.z = (emb.userData.bz as number) + Math.sin(t * 3.1) * 0.5 * P;
+        }
         break;
       }
       case 3: {
-        const k = 0.5 + 0.5 * Math.sin(nowSec * 3.2);
-        hotMat.color.copy(scA.setHex(0xff2a85)).lerp(scB.setHex(0x00f5ff), k).multiplyScalar(1.45);
-        glassMat.color.copy(hotMat.color).multiplyScalar(0.7);
-        glassMat.opacity = 0.34 + 0.18 * Math.sin(nowSec * 11);
+        // PRISM HYPER-LASER: white ceramic + slate, chromatic magenta/cyan
+        darkMat.color.setHex(0x364055);
+        lightMat.color.setHex(0xf2f6fb);
+        const k = 0.5 + 0.5 * Math.sin(t * 3.2);
+        hotMat.color.copy(scA.setHex(0xff2a85)).lerp(scB.setHex(0x00f5ff), k).multiplyScalar(1.5);
+        brightMat.color.setHex(0xffffff).multiplyScalar(1.2);
+        glassMat.color.copy(scA.setHex(0x00f5ff)).lerp(scB.setHex(0xff2a85), k).multiplyScalar(0.8);
+        glassMat.opacity = 0.4 + 0.18 * Math.sin(t * 11);
+        const prism = ag[0];
+        if (prism) {
+          prism.rotation.set(t * 0.9, t * 1.7, t * 0.5);
+          prism.position.z = (prism.userData.bz as number) + Math.sin(t * 2.2) * 0.45 * P;
+        }
+        if (ag[1]) ag[1].quaternion.setFromAxisAngle(AXIS_DIR, t * 2.4);
+        if (ag[2]) ag[2].quaternion.setFromAxisAngle(AXIS_DIR, -t * 3.1);
         break;
       }
       case 4: {
-        hotMat.color.setHex(0xfacc15).lerp(WHITE, 0.35 + 0.35 * Math.sin(nowSec * 50)).multiplyScalar(1.15);
-        const idx = ((nowSec * 22) | 0) % 3;
-        const quiet = Math.sin(nowSec * 37.3) > 0.82;
-        for (let i = 0; i < arcMeshes.length; i++) arcMeshes[i].visible = !quiet && i === idx;
+        // THUNDER VOLT: storm-navy insulator, copper-gold coils, blue-white core
+        darkMat.color.setHex(0x111a3d);
+        goldMat.color.setHex(0xd9893a);
+        hotMat.color.copy(scA.setHex(0x38e8ff)).lerp(WHITE, 0.4 + 0.4 * Math.sin(t * 50)).multiplyScalar(1.3);
+        brightMat.color.copy(scA.setHex(0xffe27a)).lerp(WHITE, 0.5 + 0.5 * Math.sin(t * 61)).multiplyScalar(1.3);
+        glassMat.color.setHex(0x38bdf8);
+        glassMat.opacity = 0.34 + 0.2 * Math.sin(t * 37);
+        // floating Tesla capacitor orbs levitate in anti-phase
+        nudge(ag[0], Math.sin(t * 2.2) * 0.6, Math.sin(t * 1.5) * 0.4, Math.sin(t * 3.1) * 0.6);
+        nudge(ag[1], Math.sin(t * 2.2 + Math.PI) * 0.6, Math.sin(t * 1.5 + Math.PI) * 0.4, Math.sin(t * 3.1 + Math.PI) * 0.6);
+        const s1 = 1 + 0.14 * Math.sin(t * 28);
+        if (ag[0]) ag[0].scale.setScalar(s1);
+        if (ag[1]) ag[1].scale.setScalar(2 - s1);
+        // 5 pre-built lightning arc cages strobe rapidly across the blade & prongs
+        const idx = ((t * 24) | 0) % arcMeshes.length;
+        const idx2 = (idx + 2 + (((t * 7) | 0) % 2)) % arcMeshes.length;
+        const quiet = Math.sin(t * 37.3) > 0.86;
+        for (let i = 0; i < arcMeshes.length; i++) arcMeshes[i].visible = !quiet && (i === idx || i === idx2);
         break;
       }
       case 5: {
-        hotMat.color.copy(scA.setHex(0xa855f7)).lerp(scB.setHex(0xf0abfc), 0.5 + 0.5 * Math.sin(nowSec * 4.1)).multiplyScalar(1.3);
-        brightMat.color.setHex(0xffffff).multiplyScalar(1.1);
+        // RONIN KATANA: indigo / dark-steel, mirror silver, gold, crimson-violet hamon, sakura-pink petals
+        darkMat.color.setHex(0x1d2150);
+        lightMat.color.setHex(0xe6ecf8);
+        goldMat.color.setHex(0xf2c14e);
+        hotMat.color.copy(scA.setHex(0xff2a55)).lerp(scB.setHex(0xa855f7), 0.5 + 0.5 * Math.sin(t * 4.1)).multiplyScalar(1.35);
+        brightMat.color.setHex(0xffffff).multiplyScalar(1.15);
+        glassMat.color.setHex(0xff8fb8);
+        glassMat.opacity = 0.62 + 0.18 * Math.sin(t * 3.3);
         const bm = brightMeshes[5];
         if (bm) {
-          // glint sweeps cleanly up the blade, then resets
-          const ph = (nowSec * 0.85) % 1;
-          const s = ph * 12.5 * P;
-          bm.position.set(DIR_X * s, DIR_Y * s, 0);
+          // glint sweeps cleanly up the curved blade, then resets
+          const ph = (t * 0.85) % 1;
+          const sPos = 3.0 + ph * 10.5;
+          bm.position.set((DIR_X * sPos + NRM_X * katanaCurve(sPos)) * P, (DIR_Y * sPos + NRM_Y * katanaCurve(sPos)) * P, 0);
           bm.scale.setScalar(Math.sin(ph * Math.PI) * 0.9 + 0.1);
+        }
+        if (ag[0]) {
+          ag[0].rotation.z = t * 0.8;
+          ag[0].position.z = (ag[0].userData.bz as number) + Math.sin(t * 1.9) * 0.6 * P;
+        }
+        if (ag[1]) {
+          ag[1].rotation.z = -t * 1.15;
+          ag[1].position.z = (ag[1].userData.bz as number) + Math.sin(t * 2.4 + 1) * 0.5 * P;
         }
         break;
       }
       default:
-        break;
+        return;
+    }
+    // World Slash violet override + hit flash compose on top of the style palette
+    if (voidAmt > 0.001) {
+      hotMat.color.lerp(voidCol, voidAmt * 0.75);
+      glassMat.color.lerp(voidCol, voidAmt * 0.7);
+      brightMat.color.lerp(voidCol, voidAmt * 0.35);
+      darkMat.color.lerp(voidCol, voidAmt * 0.18);
+      lightMat.color.lerp(voidCol, voidAmt * 0.3);
+      goldMat.color.lerp(voidCol, voidAmt * 0.4);
+    }
+    if (flashAmt > 0.01) {
+      darkMat.color.lerp(WHITE, flashAmt);
+      lightMat.color.lerp(WHITE, flashAmt);
+      goldMat.color.lerp(WHITE, flashAmt);
+      hotMat.color.lerp(WHITE, flashAmt);
+      brightMat.color.lerp(WHITE, flashAmt);
     }
   };
 
@@ -856,6 +1344,8 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
     const s = id >= 0 && id < STYLE_COUNT ? id | 0 : 0;
     if (s === style) return;
     style = s;
+    // Classic arrow shows ONLY for style 0: special cursors are full-replacement sculpted silhouettes
+    for (const g of baseGroups) g.visible = s === 0;
     for (let i = 1; i < STYLE_COUNT; i++) {
       const g = styleGroups[i];
       if (g) g.visible = i === s;
@@ -941,6 +1431,7 @@ export function createCursorRig(colorHex: number, isViewmodel: boolean, styleId 
       haloMat.dispose();
       darkMat.dispose();
       lightMat.dispose();
+      goldMat.dispose();
       hotMat.dispose();
       brightMat.dispose();
       glassMat.dispose();
@@ -1346,7 +1837,8 @@ export class CursorViewModel {
       this.slamE * 0.35 +
       this.wsE * 0.3 +
       W * 1.15;
-    if (this.styleId === 2) inten = Math.max(inten, 0.85); // INFERNO BLADE: permanent flame aura even at 0 streak
+    inten *= STYLE_AURA_MUL[this.styleId] ?? 1;
+    if (this.styleId === 2) inten = Math.max(inten, 0.95); // SOLAR INFERNO: roaring flame aura even at 0 streak
     this.aura.update(nowSec, clamp(inten, 0, 1.9), flameLevel >= 4, this.wsE > 0.35);
   }
 
@@ -1624,6 +2116,8 @@ export class RemoteCursorAvatar {
   flameAcc = 0;
   /** Fractional void-vortex flame accumulator owned by the renderer (World Slash holders). */
   voidAcc = 0;
+  /** Fractional cosmetic-accent accumulator owned by the renderer (electric sparks / sakura / embers). */
+  accentAcc = 0;
 
   constructor(id: number, colorHex: number, styleId = 0) {
     this.id = id;
@@ -1640,6 +2134,11 @@ export class RemoteCursorAvatar {
     this.root.rotation.order = 'YXZ';
     this.plate.sprite.position.set(0, CURSOR_HEIGHT * 0.5 * AVATAR_SCALE + 0.55, 0);
     this.root.add(this.plate.sprite);
+  }
+
+  /** Currently shown cursor cosmetic (CursorStyleId 0..5). */
+  get style(): number {
+    return this.styleId;
   }
 
   /** Equip a cursor cosmetic (CursorStyleId 0..5). */
@@ -1743,7 +2242,8 @@ export class RemoteCursorAvatar {
       }
       const speedN = clamp(Math.hypot(v.vx, v.vy, v.vz) / 40, 0, 1);
       let inten = 0.3 + flameLevel * 0.17 + speedN * 0.3 + (dashing ? 0.4 : 0) + this.wsE * 0.25 + this.chargeE * 0.7;
-      if (eternalFlame) inten = Math.max(inten, 0.85); // INFERNO BLADE keeps burning even at 0 streak
+      inten *= STYLE_AURA_MUL[this.styleId] ?? 1;
+      if (eternalFlame) inten = Math.max(inten, 0.95); // SOLAR INFERNO keeps roaring even at 0 streak
       this.aura.update(nowSec + this.phase, inten, flameLevel >= 4, this.wsE > 0.35);
     } else if (this.aura) {
       this.aura.mesh.visible = false;

@@ -15,7 +15,8 @@ import {
 } from '../../../shared/constants.js';
 import type { AttackVfxPayload, GameSettings, KillcamCameraPose, RemotePlayerView } from '../types.js';
 import { ArenaBuilder, FOG_COLOR } from './arenaBuilder.js';
-import { CursorViewModel, RemoteCursorAvatar, disposeCursorGeometries } from './cursorMesh.js';import { disposePixelTextures } from './pixelTextures.js';
+import { CursorViewModel, RemoteCursorAvatar, disposeCursorGeometries } from './cursorMesh.js';
+import { disposePixelTextures } from './pixelTextures.js';
 import { VfxSystem } from './vfx.js';
 
 export interface RendererLocalFrameInput {
@@ -112,6 +113,9 @@ export class GameRenderer {
 
   // flames
   private localStreak = 0;
+  /** equipped CursorStyleId of the local player (0..5) */
+  private localStyle = 0;
+  private localTrailAcc = 0;
   private localFlameAcc = 0;
   private localVoidAcc = 0;
 
@@ -166,6 +170,9 @@ export class GameRenderer {
 
     this.arena = new ArenaBuilder(this.scene);
     this.vfx = new VfxSystem(this.scene);
+    this.arena.setSubCubeDebrisCallback((x, y, z, sx, sy, sz, vx, vy, vz, col, hot) =>
+      this.vfx.spawnSubCubeDebris(x, y, z, sx, sy, sz, vx, vy, vz, col, hot)
+    );
     this.viewmodel = new CursorViewModel(CURSOR_COLORS[0]);
     this.camera.add(this.viewmodel.root);
 
@@ -207,7 +214,8 @@ export class GameRenderer {
 
   /** Equip the local cursor cosmetic (CursorStyleId 0..5). */
   setLocalStyle(styleId: number): void {
-    this.viewmodel.setStyle(styleId);
+    this.localStyle = styleId >= 0 && styleId < 6 ? styleId | 0 : 0;
+    this.viewmodel.setStyle(this.localStyle);
   }
 
   private resize(): void {
@@ -242,7 +250,9 @@ export class GameRenderer {
 
   spawnAttackVfx(vfx: AttackVfxPayload): void {
     const streak = vfx.isLocal ? this.localStreak : (this.avatars.get(vfx.attackerId)?.streak ?? 0);
-    this.vfx.spawnAttack(vfx, streak);
+    const style = vfx.cursorStyle ?? (vfx.isLocal ? this.localStyle : (this.avatars.get(vfx.attackerId)?.style ?? 0));
+    this.arena.recordSlashCut(vfx.ox, vfx.oy, vfx.oz, vfx.dx, vfx.dy, vfx.dz, vfx.kind, vfx.colorHex);
+    this.vfx.spawnAttack(vfx, streak, style);
     switch (vfx.kind) {
       case AttackKind.FlashSlam:
         this.shakeByDistance(vfx.ox, vfx.oy, vfx.oz, 34, vfx.isLocal ? 0.8 : 0.6);
@@ -346,9 +356,14 @@ export class GameRenderer {
     kind: number,
     colorHex: number,
     flameBoost = false,
-    plasma = false
+    plasma = false,
+    dx = 0,
+    dy = 0,
+    dz = -1,
+    charge = 0,
+    cursorStyle = 0
   ): void {
-    this.vfx.spawnSurfaceScar(x, y, z, nx, ny, nz, kind, colorHex, flameBoost, plasma);
+    this.vfx.spawnSurfaceScar(x, y, z, nx, ny, nz, kind, colorHex, flameBoost, plasma, dx, dy, dz, charge, cursorStyle);
   }
 
   spawnFlameBurst(x: number, y: number, z: number, count: number, plasma = false): void {
@@ -404,6 +419,9 @@ export class GameRenderer {
     }
 
     this.localStreak = frame.streak;
+    if (frame.cursorStyle !== undefined && frame.cursorStyle !== this.localStyle) {
+      this.localStyle = frame.cursorStyle >= 0 && frame.cursorStyle < 6 ? frame.cursorStyle | 0 : 0;
+    }
     this.updateCamera(frame, dt);
     const cam = this.camera.position;
 
@@ -484,13 +502,15 @@ export class GameRenderer {
     const lvl = getKillstreakTier(v.streak).flameLevel;
     if (v.streak >= 2) rate += 9 + lvl * 7;
     if (speed > TRAIL_SPEED) rate += (speed - TRAIL_SPEED) * 1.4;
+    const dx = v.x - cx;
+    const dy = v.y - cy;
+    const dz = v.z - cz;
+    const near = dx * dx + dy * dy + dz * dz <= 60 * 60;
+    if (near && speed > 8) this.emitStyleAccent(a.style, v.x, v.y, v.z, v.vx, v.vz, speed, dt, a);
     if (rate <= 0) {
       a.flameAcc = 0;
       return;
     }
-    const dx = v.x - cx;
-    const dy = v.y - cy;
-    const dz = v.z - cz;
     if (dx * dx + dy * dy + dz * dz > 90 * 90) return; // too far to read; spare the pool
     a.flameAcc = Math.min(a.flameAcc + rate * dt, 4);
     const sp = Math.max(1, Math.hypot(v.vx, v.vz));
@@ -562,6 +582,58 @@ export class GameRenderer {
     this.localVoidAcc = this.emitVoidVortex(frame.x, frame.y, frame.z, rate, dt, this.localVoidAcc, nowSec, 1.5 + charge * 0.8);
   }
 
+  /** Light cosmetic movement accent (sakura / sparks / embers) behind a moving player: a few particles per second, never spammy. */
+  private emitStyleAccent(style: number, x: number, y: number, z: number, vx: number, vz: number, speed: number, dt: number, a: RemoteCursorAvatar): void {
+    let rate = 0;
+    if (style === 4) rate = 5;
+    else if (style === 5) rate = 4.5;
+    else if (style === 2) rate = 6;
+    if (rate <= 0) {
+      a.accentAcc = 0;
+      return;
+    }
+    a.accentAcc = Math.min(a.accentAcc + rate * dt * Math.min(2, speed / 14), 2);
+    while (a.accentAcc >= 1) {
+      a.accentAcc -= 1;
+      this.spawnStyleAccentParticle(style, x, y, z, vx, vz);
+    }
+  }
+
+  private emitLocalStyleAccent(frame: RendererLocalFrameInput, dt: number): void {
+    const style = this.localStyle;
+    const speed = Math.hypot(frame.vx, frame.vz);
+    let rate = 0;
+    if (style === 4) rate = 4;
+    else if (style === 5) rate = 3.5;
+    else if (style === 2) rate = 4.5;
+    if (rate <= 0 || speed < 8) {
+      this.localTrailAcc = 0;
+      return;
+    }
+    this.localTrailAcc = Math.min(this.localTrailAcc + rate * dt * Math.min(2, speed / 14), 2);
+    while (this.localTrailAcc >= 1) {
+      this.localTrailAcc -= 1;
+      this.spawnStyleAccentParticle(style, frame.x, frame.y, frame.z, frame.vx, frame.vz);
+    }
+  }
+
+  private spawnStyleAccentParticle(style: number, x: number, y: number, z: number, vx: number, vz: number): void {
+    const sp = Math.max(1, Math.hypot(vx, vz));
+    const bx = -vx / sp;
+    const bz = -vz / sp;
+    const px = x + bx * 0.7 + (Math.random() - 0.5) * 0.7;
+    const py = y + 0.2 + Math.random() * 1.3;
+    const pz = z + bz * 0.7 + (Math.random() - 0.5) * 0.7;
+    if (style === 4) {
+      // tiny electric spark
+      this.vfx.spawnPixelLightning(px, py, pz, px + (Math.random() - 0.5) * 1.2, py + (Math.random() - 0.5) * 1.0, pz + (Math.random() - 0.5) * 1.2, 3, 0.18, 0.03, 0.1, 0x38e8ff, 0xffffff, 0);
+    } else if (style === 5) {
+      this.vfx.spawnPetalAccent(px, py, pz, bx * 1.2, bz * 1.2);
+    } else if (style === 2) {
+      this.vfx.spawnFlame(px, py, pz, bx * 0.8 + (Math.random() - 0.5) * 0.6, 0.8 + Math.random() * 1.4, bz * 0.8 + (Math.random() - 0.5) * 0.6, 0.35 + Math.random() * 0.3, 0.14 + Math.random() * 0.1);
+    }
+  }
+
   /** Subtle trail flames behind the local player while dashing or on a killstreak. */
   private emitLocalTrail(frame: RendererLocalFrameInput, dt: number): void {
     if (!frame.inGame || frame.dead) {
@@ -569,6 +641,7 @@ export class GameRenderer {
       return;
     }
     const lvl = getKillstreakTier(frame.streak).flameLevel;
+    this.emitLocalStyleAccent(frame, dt);
     let rate = 0;
     if (frame.dashing) rate += 50;
     if (frame.streak >= 2) rate += 4 + lvl * 3;

@@ -467,6 +467,8 @@ export class ArenaBuilder {
   private subColDirty = false;
   private subMatDirty = false;
   private subDebrisCb: SubCubeDebrisCallback | null = null;
+  /** true while resyncing a snapshot: carve silently (no debris burst on join) */
+  private subSilent = false;
 
   // recent slash (origin / direction) for carving & cascade ordering
   private readonly cutO = new Float32Array(3);
@@ -1235,6 +1237,7 @@ export class ArenaBuilder {
 
   syncAllDestructibles(states: readonly { hp: number; broken: boolean }[]): void {
     const n = Math.min(states.length, this.defs.length);
+    this.subSilent = true;
     for (let i = 0; i < n; i++) {
       const s = states[i];
       const maxHp = this.defs[i].maxHp;
@@ -1251,6 +1254,7 @@ export class ArenaBuilder {
       this.subMode[i] = 0;
       if (!s.broken && this.hpRatio[i] < 0.9999) this.stepSubCubes(i, false);
     }
+    this.subSilent = false;
   }
 
   // -------------------------------------------------------------------------
@@ -1459,7 +1463,7 @@ export class ArenaBuilder {
   /** Launch one sub-cube of block `id` as physical debris right now. */
   private launchSub(id: number, bit: number, hot: boolean, speedMul: number): void {
     const cb = this.subDebrisCb;
-    if (!cb) return;
+    if (!cb || this.subSilent) return;
     const d = this.defs[id];
     const sx = ((bit & 1) !== 0 ? 0.5 : -0.5) * d.hx;
     const sy = ((bit & 2) !== 0 ? 0.5 : -0.5) * d.hy;
