@@ -1,0 +1,99 @@
+export const SERVER_TICK_HZ = 20;
+export const SERVER_TICK_MS = 1000 / SERVER_TICK_HZ;
+export const PHYSICS_FIXED_DT = 1 / 120;
+export const MAX_PLAYERS = 64;
+export const MIN_POPULATED_ACTORS = 4;
+
+export const PLAYER_RADIUS = 0.55;
+export const PLAYER_HEIGHT = 1.85;
+export const SLIDE_HEIGHT = 0.9;
+export const EYE_HEIGHT_STAND = 1.55;
+export const EYE_HEIGHT_SLIDE = 0.72;
+
+export const BASE_SPEED = 14;
+export const GROUND_ACCEL = 180;
+export const GROUND_FRICTION = 8.5;
+export const AIR_ACCEL = 36;
+export const AIR_STRAFE_ACCEL = 115;
+export const AIR_STRAFE_WISH_CAP = 3.2;
+
+export const SLIDE_FRICTION = 0.95;
+export const SLIDE_BOOST = 1.24;
+export const SLIDE_MIN_SPEED = 8.5;
+export const SLIDE_SLOPE_ACCEL = 26;
+export const BHOP_GRACE_S = 0.12;
+export const MAX_HARD_SPEED = 58;
+
+export const GRAVITY = 32;
+export const JUMP_SPEED = 12.2;
+
+export const DASH_SPEED = 30;
+export const DASH_BONUS = 11;
+export const DASH_DURATION_S = 0.16;
+export const DASH_CHARGES = 3;
+export const DASH_RECHARGE_S = 1.15;
+
+export const WALLRUN_GRAVITY_SCALE = 0.16;
+export const WALLRUN_MIN_SPEED = 8.0;
+export const WALLRUN_MIN_HEIGHT = 0.7;
+export const WALLRUN_STICK_FORCE = 8.0;
+export const WALLRUN_SPEED_GAIN = 4.5;
+export const WALLKICK_UP = 11.8;
+export const WALLKICK_OUT = 13.5;
+export const WALLKICK_FWD_MULT = 1.18;
+
+export const UPPERCUT_VY = 17.5;
+export const SLAM_VY = -35;
+export const SLAM_BOUNCE_WINDOW = 0.18;
+export const SLAM_BOUNCE_BONUS = 14;
+export const VOID_FALL_Y = -18;
+
+export const MAX_HP = 100;
+export const RESPAWN_TIME_S = 1.6;
+export const DESTRUCTIBLE_REGEN_MS = 20000;
+export const CORE_EXPLOSION_RADIUS = 6.5;
+export const CORE_EXPLOSION_DAMAGE = 45;
+export const FLOW_MAX = 100;
+
+export const ARENA_HALF_EXTENT = 58;
+export const MAX_NAME_LENGTH = 16;
+
+export const enum AttackKind {
+  Slash1 = 0,
+  Slash2 = 1,
+  Slash3 = 2,
+  FlashWave = 3,
+  Uppercut = 4,
+  FlashSlam = 5,
+  FlashNova = 6,
+}
+
+export const FLAG_GROUNDED = 1 << 0;
+export const FLAG_SLIDING = 1 << 1;
+export const FLAG_WALLRUN_L = 1 << 2;
+export const FLAG_WALLRUN_R = 1 << 3;
+export const FLAG_DASHING = 1 << 4;
+export const FLAG_DEAD = 1 << 5;
+export const FLAG_SLAMMING = 1 << 6;
+export const FLAG_BOT = 1 << 7;
+
+export const CURSOR_COLORS: readonly number[] = [
+  0x00f5ff, // Cyber Cyan
+  0xff2a85, // Hot Magenta
+  0xa855f7, // Neon Violet
+  0x39ff14, // Acid Lime
+  0xffb800, // Solar Gold
+  0xff4d2e, // Laser Coral
+  0x3b82f6, // Electric Blue
+  0xf8fafc, // Pure Pixel White
+];
+
+export const STYLE_RANKS: readonly { minScore: number; label: string; color: string }[] = [
+  { minScore: 0, label: 'D', color: '#94a3b8' },
+  { minScore: 150, label: 'C', color: '#38bdf8' },
+  { minScore: 400, label: 'B', color: '#34d399' },
+  { minScore: 800, label: 'A', color: '#facc15' },
+  { minScore: 1400, label: 'S', color: '#fb923c' },
+  { minScore: 2200, label: 'SS', color: '#f43f5e' },
+  { minScore: 3400, label: 'PIXEL GOD', color: '#e879f9' },
+];

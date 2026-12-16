@@ -1,0 +1,640 @@
+import * as THREE from 'three';
+
+/**
+ * Procedural pixel-art texture factory.
+ * Every texture is a CanvasTexture with NearestFilter, no mipmaps, sRGB colour space.
+ * Textures are cached; call disposePixelTextures() on teardown.
+ */
+
+type Draw = (ctx: CanvasRenderingContext2D, w: number, h: number) => void;
+
+const cache = new Map<string, THREE.CanvasTexture>();
+
+function mulberry32(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function clamp255(v: number): number {
+  return v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+}
+
+/** hex -> css rgb string, with brightness multiplier. */
+function css(hex: number, mul = 1): string {
+  const r = clamp255(((hex >> 16) & 255) * mul);
+  const g = clamp255(((hex >> 8) & 255) * mul);
+  const b = clamp255((hex & 255) * mul);
+  return `rgb(${r},${g},${b})`;
+}
+
+function cssMix(a: number, b: number, t: number): string {
+  const r = clamp255(((a >> 16) & 255) * (1 - t) + ((b >> 16) & 255) * t);
+  const g = clamp255(((a >> 8) & 255) * (1 - t) + ((b >> 8) & 255) * t);
+  const bl = clamp255((a & 255) * (1 - t) + (b & 255) * t);
+  return `rgb(${r},${g},${bl})`;
+}
+
+function makeTexture(
+  w: number,
+  h: number,
+  draw: Draw,
+  repeat: boolean,
+  key: string
+): THREE.CanvasTexture {
+  const hit = cache.get(key);
+  if (hit) return hit;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('2D canvas unavailable');
+  ctx.imageSmoothingEnabled = false;
+  draw(ctx, w, h);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.anisotropy = 1;
+  if (repeat) {
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+  } else {
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+  }
+  tex.needsUpdate = true;
+  cache.set(key, tex);
+  return tex;
+}
+
+function px(ctx: CanvasRenderingContext2D, x: number, y: number, color: string, w = 1, h = 1): void {
+  ctx.fillStyle = color;
+  ctx.fillRect(x, y, w, h);
+}
+
+const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+function bayer(x: number, y: number): number {
+  return (BAYER4[(y & 3) * 4 + (x & 3)] + 0.5) / 16;
+}
+
+// ---------------------------------------------------------------------------
+// Static environment textures
+// ---------------------------------------------------------------------------
+
+/** 32x32 dark slate/indigo cyber grid floor tile. */
+export function getGridFloorTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(1337);
+      px(ctx, 0, 0, '#0d1021', w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const r = rnd();
+          if (r < 0.14) px(ctx, x, y, '#12172e');
+          else if (r < 0.22) px(ctx, x, y, '#0a0d1a');
+          else if (r > 0.992) px(ctx, x, y, '#1b2250');
+        }
+      }
+      // glow halo next to lines
+      for (let i = 1; i < 32; i++) {
+        px(ctx, i, 1, '#0b2a40');
+        px(ctx, 1, i, '#0b2a40');
+        px(ctx, i, 31, '#150f33');
+        px(ctx, 31, i, '#150f33');
+      }
+      // primary cyan grid lines (top row / left column)
+      px(ctx, 0, 0, '#19e3ff', w, 1);
+      px(ctx, 0, 0, '#19e3ff', 1, h);
+      // secondary purple dashed cross lines
+      for (let i = 0; i < 32; i++) {
+        if ((i >> 2) % 2 === 0) {
+          px(ctx, i, 16, '#5b2bb5');
+          px(ctx, 16, i, '#5b2bb5');
+        }
+      }
+      // micro rivets
+      const rivets: [number, number][] = [
+        [3, 3],
+        [28, 3],
+        [3, 28],
+        [28, 28],
+        [16, 16],
+      ];
+      for (const [rx, ry] of rivets) {
+        px(ctx, rx, ry, '#8fd8ff');
+        px(ctx, rx + 1, ry + 1, '#05060f');
+      }
+    },
+    true,
+    'floor'
+  );
+}
+
+/** 32x32 dark concrete panel with glowing neon trim along the top edge. */
+export function getConcreteTexture(neonHex: number): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(neonHex ^ 0x9e3779);
+      px(ctx, 0, 0, '#1a1e38', w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const r = rnd();
+          if (r < 0.16) px(ctx, x, y, '#20254a');
+          else if (r < 0.3) px(ctx, x, y, '#14172d');
+          else if (r > 0.985) px(ctx, x, y, '#2e3566');
+        }
+      }
+      // panel seams
+      px(ctx, 0, 16, '#0d0f20', w, 1);
+      px(ctx, 0, 17, '#252b55', w, 1);
+      px(ctx, 0, 0, '#0d0f20', 1, h);
+      px(ctx, 16, 2, '#0d0f20', 1, 14);
+      px(ctx, 8, 18, '#0d0f20', 1, 14);
+      px(ctx, 24, 18, '#0d0f20', 1, 14);
+      // neon trim top
+      px(ctx, 0, 0, css(neonHex, 1), w, 1);
+      px(ctx, 0, 1, css(neonHex, 0.55), w, 1);
+      px(ctx, 0, 2, css(neonHex, 0.2), w, 1);
+      // faint mid strip, dotted
+      for (let x = 0; x < w; x += 2) px(ctx, x, 15, css(neonHex, 0.3));
+      // lower trim hint
+      px(ctx, 0, 31, css(neonHex, 0.35), w, 1);
+      // rivets
+      const rivets: [number, number][] = [
+        [3, 5],
+        [28, 5],
+        [3, 21],
+        [28, 21],
+        [12, 27],
+        [20, 27],
+      ];
+      for (const [rx, ry] of rivets) {
+        px(ctx, rx, ry, '#7c86b8');
+        px(ctx, rx + 1, ry + 1, '#090b17');
+      }
+    },
+    true,
+    `concrete:${neonHex}`
+  );
+}
+
+/** 64x32 holographic billboard: directional glowing '>>>' chevrons (scroll offset.x each frame). */
+export function getWallrunTexture(neonHex: number): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(neonHex ^ 0x51ed27);
+      px(ctx, 0, 0, css(neonHex, 0.1), w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (rnd() < 0.12) px(ctx, x, y, css(neonHex, 0.16));
+          if (y % 4 === 0 && (x & 1) === 0) px(ctx, x, y, css(neonHex, 0.19)); // scanlines
+        }
+      }
+      // frame
+      px(ctx, 0, 0, css(neonHex, 0.9), w, 1);
+      px(ctx, 0, h - 1, css(neonHex, 0.9), w, 1);
+      px(ctx, 0, 1, css(neonHex, 0.35), w, 1);
+      px(ctx, 0, h - 2, css(neonHex, 0.35), w, 1);
+      // chevrons >>> pointing +u
+      const levels = [0.55, 0.78, 1.0];
+      const cy = 16;
+      for (let i = 0; i < 3; i++) {
+        const x0 = 4 + i * 20;
+        const lv = levels[i];
+        for (let r = -10; r <= 10; r++) {
+          const dx = 10 - Math.abs(r);
+          const x = x0 + dx * 0.9;
+          const xi = Math.round(x);
+          px(ctx, xi - 1, cy + r, css(neonHex, 0.45 * lv), 1, 1); // glow behind
+          px(ctx, xi, cy + r, css(neonHex, lv), 3, 1);
+          px(ctx, xi + 1, cy + r, cssMix(neonHex, 0xffffff, 0.65 * lv), 1, 1);
+        }
+      }
+    },
+    true,
+    `wallrun:${neonHex}`
+  );
+}
+
+/** 32x32 speed-pad chevron '^^^' arrows pointing up the canvas (+v). */
+export function getRampTexture(neonHex: number): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(neonHex ^ 0xabcdef);
+      px(ctx, 0, 0, css(neonHex, 0.12), w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (rnd() < 0.1) px(ctx, x, y, css(neonHex, 0.2));
+        }
+      }
+      // edge strips
+      px(ctx, 0, 0, css(neonHex, 0.85), 1, h);
+      px(ctx, w - 1, 0, css(neonHex, 0.85), 1, h);
+      px(ctx, 1, 0, css(neonHex, 0.3), 1, h);
+      px(ctx, w - 2, 0, css(neonHex, 0.3), 1, h);
+      // three stacked chevrons, gold / lime / cyan tinted for variety
+      const accent = [0xffd23a, neonHex, 0x2cf0ff];
+      for (let i = 0; i < 3; i++) {
+        const y0 = 4 + i * 9;
+        for (let c = 4; c <= 27; c++) {
+          const dy = Math.round(Math.abs(c - 15.5) * 0.6);
+          const y = y0 + dy;
+          px(ctx, c, y, css(accent[i], 0.5), 1, 1);
+          px(ctx, c, y + 1, css(accent[i], 1), 1, 2);
+          px(ctx, c, y + 2, cssMix(accent[i], 0xffffff, 0.5), 1, 1);
+        }
+      }
+    },
+    true,
+    `ramp:${neonHex}`
+  );
+}
+
+/** 32x32 round jump pad: concentric rings + up arrow. */
+export function getJumpPadTexture(neonHex: number): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      px(ctx, 0, 0, '#06060f', w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const d = Math.hypot(x - 15.5, y - 15.5);
+          if (d > 15.8) continue;
+          let c = css(neonHex, 0.12);
+          if (d > 14) c = css(neonHex, 1);
+          else if (d > 12.5) c = css(neonHex, 0.35);
+          else if (d > 10 && d < 11.5) c = css(neonHex, 0.8);
+          else if (d > 6 && d < 7.2) c = css(neonHex, 0.55);
+          px(ctx, x, y, c);
+        }
+      }
+      // big up arrow
+      for (let r = 0; r < 9; r++) px(ctx, 15 - r, 7 + r, '#ffe14a', (r + 1) * 2, 2);
+      px(ctx, 13, 16, '#ffe14a', 6, 9);
+      px(ctx, 14, 12, '#ffffff', 4, 2);
+    },
+    false,
+    `pad:${neonHex}`
+  );
+}
+
+/** 32x32 skyscraper window grid: tiny glowing cyan / pink / gold windows on a dark tower. */
+export function getSkyscraperWindowTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(777);
+      px(ctx, 0, 0, '#07071a', w, h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (rnd() < 0.1) px(ctx, x, y, '#0c0c26');
+        }
+      }
+      const palette = ['#22d3ee', '#22d3ee', '#f472b6', '#f472b6', '#fbbf24', '#e0f2fe', '#a78bfa'];
+      for (let cy = 0; cy < 8; cy++) {
+        for (let cx = 0; cx < 8; cx++) {
+          const roll = rnd();
+          const x = cx * 4;
+          const y = cy * 4;
+          if (roll < 0.42) {
+            const col = palette[Math.floor(rnd() * palette.length)];
+            px(ctx, x, y + 1, col, 3, 2);
+          } else if (roll < 0.55) {
+            px(ctx, x, y + 1, '#161a3d', 3, 2); // dim window
+          }
+        }
+      }
+      // structural vertical pylons
+      px(ctx, 0, 0, '#10113a', 1, h);
+      px(ctx, 16, 0, '#10113a', 1, h);
+      // floor-band
+      px(ctx, 0, 31, '#1a1f55', w, 1);
+    },
+    true,
+    'skyscraper'
+  );
+}
+
+/** 32x32 faint city-street grid for the ground far below the arena. */
+export function getCityGroundTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(4242);
+      px(ctx, 0, 0, '#080716', w, h);
+      for (let i = 0; i < 90; i++) px(ctx, Math.floor(rnd() * 32), Math.floor(rnd() * 32), '#0e0c24');
+      px(ctx, 0, 0, '#b0197a', w, 1);
+      px(ctx, 0, 0, '#b0197a', 1, h);
+      px(ctx, 16, 0, '#12607a', 1, h);
+      px(ctx, 0, 16, '#12607a', w, 1);
+      // moving-car dots
+      for (let i = 0; i < 6; i++) px(ctx, Math.floor(rnd() * 32), 0, '#ffd23a');
+    },
+    true,
+    'cityground'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Destructible block textures
+// ---------------------------------------------------------------------------
+
+export type DestructibleTexKind = 'crate' | 'glass' | 'pillar' | 'bridge' | 'core';
+
+function drawCrate(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+  const rnd = mulberry32(31);
+  px(ctx, 0, 0, '#8a5316', w, h);
+  // wood planks
+  for (let y = 0; y < h; y += 8) {
+    px(ctx, 0, y, '#5e3508', w, 1);
+    px(ctx, 0, y + 1, '#a8691c', w, 1);
+  }
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const r = rnd();
+      if (r < 0.15) px(ctx, x, y, '#7a4710');
+      else if (r > 0.9) px(ctx, x, y, '#9a5e1a');
+    }
+  }
+  // metal frame
+  const frame = '#262a40';
+  px(ctx, 0, 0, frame, w, 3);
+  px(ctx, 0, h - 3, frame, w, 3);
+  px(ctx, 0, 0, frame, 3, h);
+  px(ctx, w - 3, 0, frame, 3, h);
+  // neon gold inner trim
+  px(ctx, 3, 3, '#ffb800', w - 6, 1);
+  px(ctx, 3, h - 4, '#ffb800', w - 6, 1);
+  px(ctx, 3, 3, '#ffb800', 1, h - 6);
+  px(ctx, w - 4, 3, '#ffb800', 1, h - 6);
+  // X brace
+  for (let i = 4; i < w - 4; i++) {
+    px(ctx, i, i, '#3a3e5c', 2, 1);
+    px(ctx, w - 1 - i, i, '#3a3e5c', 2, 1);
+    px(ctx, i, i + 1, '#171a2b');
+  }
+  // rivets
+  for (const [x, y] of [
+    [1, 1],
+    [w - 2, 1],
+    [1, h - 2],
+    [w - 2, h - 2],
+  ] as [number, number][]) {
+    px(ctx, x, y, '#ffe9a0');
+  }
+}
+
+function drawGlass(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+  ctx.clearRect(0, 0, w, h);
+  px(ctx, 0, 0, 'rgba(0,245,255,0.30)', w, h);
+  // diagonal gloss streaks
+  for (let i = -h; i < w; i += 11) {
+    for (let k = 0; k < h; k++) {
+      const x = i + k;
+      if (x >= 0 && x < w) {
+        px(ctx, x, h - 1 - k, 'rgba(210,255,255,0.45)');
+        if (k % 3 !== 0 && x + 1 < w) px(ctx, x + 1, h - 1 - k, 'rgba(210,255,255,0.22)');
+      }
+    }
+  }
+  // cell grid
+  px(ctx, 0, 0, 'rgba(120,255,255,0.95)', w, 1);
+  px(ctx, 0, h - 1, 'rgba(120,255,255,0.95)', w, 1);
+  px(ctx, 0, 0, 'rgba(120,255,255,0.95)', 1, h);
+  px(ctx, w - 1, 0, 'rgba(120,255,255,0.95)', 1, h);
+  px(ctx, 0, 16, 'rgba(120,255,255,0.45)', w, 1);
+  px(ctx, 16, 0, 'rgba(120,255,255,0.45)', 1, h);
+  px(ctx, 1, 1, '#ffffff', 2, 1);
+  px(ctx, 1, 2, '#ffffff', 1, 1);
+}
+
+function drawBridge(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+  const rnd = mulberry32(99);
+  px(ctx, 0, 0, '#0a1a52', w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const r = rnd();
+      if (r < 0.2) px(ctx, x, y, '#10286e');
+    }
+  }
+  // plasma current lines (zig-zag)
+  for (let row = 0; row < 4; row++) {
+    const baseY = 4 + row * 8;
+    for (let x = 0; x < w; x++) {
+      const y = baseY + Math.round(Math.sin(x * 0.55 + row) * 2);
+      px(ctx, x, y, '#3b82f6');
+      px(ctx, x, y + 1, '#93c5fd');
+      if (x % 5 === row % 5) px(ctx, x, y, '#ffffff');
+    }
+  }
+  // glowing border
+  px(ctx, 0, 0, '#60a5fa', w, 2);
+  px(ctx, 0, h - 2, '#60a5fa', w, 2);
+  px(ctx, 0, 0, '#60a5fa', 2, h);
+  px(ctx, w - 2, 0, '#60a5fa', 2, h);
+  px(ctx, 0, 0, '#e0f2fe', w, 1);
+}
+
+function drawPillar(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+  const rnd = mulberry32(555);
+  px(ctx, 0, 0, '#1d1038', w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const r = rnd();
+      if (r < 0.18) px(ctx, x, y, '#27154a');
+      else if (r < 0.28) px(ctx, x, y, '#150a2a');
+    }
+  }
+  // vertical carbon grooves
+  for (let x = 4; x < w; x += 8) {
+    px(ctx, x, 0, '#0c0618', 1, h);
+    px(ctx, x + 1, 0, '#33205e', 1, h);
+  }
+  // glowing violet bands
+  for (const y of [2, 13, 24]) {
+    px(ctx, 0, y, '#7e22ce', w, 1);
+    px(ctx, 0, y + 1, '#c084fc', w, 1);
+    px(ctx, 0, y + 2, '#7e22ce', w, 1);
+    px(ctx, 0, y - 1, '#3b1370', w, 1);
+    px(ctx, 0, y + 3, '#3b1370', w, 1);
+  }
+  px(ctx, 0, 0, '#0c0618', 1, h);
+  px(ctx, w - 1, 0, '#0c0618', 1, h);
+}
+
+function drawCore(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+  const rnd = mulberry32(2024);
+  px(ctx, 0, 0, '#2a0a22', w, h);
+  // casing
+  px(ctx, 0, 0, '#12040f', w, 2);
+  px(ctx, 0, h - 2, '#12040f', w, 2);
+  px(ctx, 0, 0, '#12040f', 2, h);
+  px(ctx, w - 2, 0, '#12040f', 2, h);
+  px(ctx, 2, 2, '#ff2a85', w - 4, 1);
+  px(ctx, 2, h - 3, '#ff2a85', w - 4, 1);
+  px(ctx, 2, 2, '#ff2a85', 1, h - 4);
+  px(ctx, w - 3, 2, '#ff2a85', 1, h - 4);
+  // unstable orb: noisy radial gradient
+  for (let y = 3; y < h - 3; y++) {
+    for (let x = 3; x < w - 3; x++) {
+      const d = Math.hypot(x - 15.5, y - 15.5) + (rnd() - 0.5) * 3.2;
+      let c: string;
+      if (d < 3) c = '#ffffff';
+      else if (d < 6) c = '#ffd6ec';
+      else if (d < 9) c = '#ff5fa8';
+      else if (d < 12) c = '#d1146e';
+      else c = '#5a0f3a';
+      px(ctx, x, y, c);
+    }
+  }
+  // crackle bolts
+  for (let i = 0; i < 4; i++) {
+    let x = 16;
+    let y = 16;
+    const ang = (i / 4) * Math.PI * 2 + 0.4;
+    for (let k = 0; k < 10; k++) {
+      x += Math.round(Math.cos(ang + (rnd() - 0.5) * 1.2) * 1.4);
+      y += Math.round(Math.sin(ang + (rnd() - 0.5) * 1.2) * 1.4);
+      if (x < 3 || y < 3 || x > w - 4 || y > h - 4) break;
+      px(ctx, x, y, '#fff3a0');
+    }
+  }
+}
+
+export function getDestructibleTexture(kind: DestructibleTexKind): THREE.CanvasTexture {
+  switch (kind) {
+    case 'crate':
+      return makeTexture(32, 32, drawCrate, true, 'd:crate');
+    case 'glass':
+      return makeTexture(32, 32, drawGlass, true, 'd:glass');
+    case 'bridge':
+      return makeTexture(32, 32, drawBridge, true, 'd:bridge');
+    case 'pillar':
+      return makeTexture(32, 32, drawPillar, true, 'd:pillar');
+    case 'core':
+      return makeTexture(32, 32, drawCore, true, 'd:core');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// VFX textures
+// ---------------------------------------------------------------------------
+
+/**
+ * 64x32 pixel crescent slash. u (x) runs along the arc (tapered at both tips),
+ * v (bottom -> top of canvas) runs inner -> outer edge. Bright jagged outer rim,
+ * dithered alpha gradient toward the inner edge.
+ */
+export function getSlashTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(8080);
+      ctx.clearRect(0, 0, w, h);
+      for (let y = 0; y < h; y++) {
+        const v = 1 - y / (h - 1); // 0 inner .. 1 outer
+        for (let x = 0; x < w; x++) {
+          const u = x / (w - 1);
+          const tip = Math.pow(Math.sin(Math.PI * u), 0.55);
+          // jagged rim
+          const jag = (rnd() - 0.5) * 0.08;
+          const a = Math.pow(Math.max(0, v + jag), 2.3) * tip;
+          if (a < 0.04) continue;
+          const dith = bayer(x, y);
+          if (a < dith * 0.9) continue;
+          let col: string;
+          let alpha: number;
+          if (v > 0.9) {
+            col = '#ffffff';
+            alpha = 1;
+          } else if (v > 0.72) {
+            col = '#e8f6ff';
+            alpha = 0.95;
+          } else if (v > 0.45) {
+            col = '#b9d4ff';
+            alpha = 0.75;
+          } else {
+            col = '#8fa6ff';
+            alpha = 0.5;
+          }
+          ctx.globalAlpha = alpha * Math.min(1, a * 1.8 + 0.25);
+          px(ctx, x, y, col);
+        }
+      }
+      ctx.globalAlpha = 1;
+    },
+    false,
+    'slash'
+  );
+}
+
+/** 8x8 soft square pixel particle sprite. */
+export function getParticleTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    8,
+    8,
+    (ctx) => {
+      ctx.clearRect(0, 0, 8, 8);
+      const rings: [number, number, number][] = [
+        [0, 8, 0.25],
+        [1, 6, 0.5],
+        [2, 4, 0.85],
+        [3, 2, 1],
+      ];
+      for (const [o, s, a] of rings) {
+        ctx.globalAlpha = a;
+        px(ctx, o, o, '#ffffff', s, s);
+        ctx.globalAlpha = 1;
+      }
+    },
+    false,
+    'particle'
+  );
+}
+
+/** 64x16 shock-ring ramp: u around the ring, v inner -> outer, bright at the outer rim. */
+export function getShockRingTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    64,
+    16,
+    (ctx, w, h) => {
+      ctx.clearRect(0, 0, w, h);
+      for (let y = 0; y < h; y++) {
+        const v = 1 - y / (h - 1);
+        for (let x = 0; x < w; x++) {
+          const a = Math.pow(v, 2.6);
+          if (a < bayer(x, y) * 0.85) continue;
+          ctx.globalAlpha = Math.min(1, 0.4 + a);
+          px(ctx, x, y, v > 0.85 ? '#ffffff' : v > 0.55 ? '#d8f0ff' : '#9fc4ff');
+        }
+      }
+      ctx.globalAlpha = 1;
+    },
+    true,
+    'shockring'
+  );
+}
+
+export function disposePixelTextures(): void {
+  for (const t of cache.values()) t.dispose();
+  cache.clear();
+}
