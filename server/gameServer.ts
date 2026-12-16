@@ -21,12 +21,15 @@ import {
   evaluateFlashWaveCapsule,
   evaluateMeleeArcHit,
   evaluateSphereAoE,
+  evaluateWorldSlashCorridor,
 } from '../shared/combat.js';
 import {
   ARENA_HALF_EXTENT,
   AttackKind,
   CORE_EXPLOSION_DAMAGE,
   CORE_EXPLOSION_RADIUS,
+  CURSOR_COLORS,
+  CURSOR_COSMETICS,
   DESTRUCTIBLE_REGEN_MS,
   FLAG_BOT,
   FLAG_DASHING,
@@ -36,16 +39,26 @@ import {
   FLAG_SLIDING,
   FLAG_WALLRUN_L,
   FLAG_WALLRUN_R,
+  FLAG_WORLD_SLASH,
+  FLAG_WS_CHARGING,
   MAX_HARD_SPEED,
   MAX_HP,
+  MAX_OVERHEALTH_HP,
   MAX_PLAYERS,
   MIN_POPULATED_ACTORS,
   PLAYER_HEIGHT,
   PLAYER_RADIUS,
+  PickupKind,
   RESPAWN_TIME_S,
   SERVER_TICK_HZ,
   SERVER_TICK_MS,
+  SHIELD_BONUS_HP,
+  SHIELD_RESPAWN_MS,
   VOID_FALL_Y,
+  VOID_RESPAWN_TIME_S,
+  WORLD_SLASH_DROP_RESPAWN_MS,
+  WORLD_SLASH_RESPAWN_MS,
+  getKillstreakTier,
 } from '../shared/constants.js';
 import {
   MSG_ATTACK,
@@ -64,6 +77,8 @@ import {
   encodeDestructiblesFull,
   encodeHit,
   encodeKill,
+  encodePickupUpdate,
+  encodePickupsFull,
   encodePong,
   encodeRosterAdd,
   encodeRosterRemove,
@@ -104,9 +119,15 @@ const MAX_BUFFERED_BYTES = 256 * 1024;
 const MAX_SNAPSHOT_SLOTS = 16;
 const WS_OPEN = 1;
 const MOTION_FLAGS_MASK =
-  FLAG_GROUNDED | FLAG_SLIDING | FLAG_WALLRUN_L | FLAG_WALLRUN_R | FLAG_DASHING | FLAG_SLAMMING;
+  FLAG_GROUNDED |
+  FLAG_SLIDING |
+  FLAG_WALLRUN_L |
+  FLAG_WALLRUN_R |
+  FLAG_DASHING |
+  FLAG_SLAMMING |
+  FLAG_WS_CHARGING;
 const BOUND_XZ = ARENA_HALF_EXTENT + 12;
-const MAX_ATTACK_KIND = AttackKind.FlashNova;
+const MAX_ATTACK_KIND = AttackKind.WorldSlash;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -155,6 +176,7 @@ export interface ActorInfo {
   id: number;
   name: string;
   colorIndex: number;
+  cursorStyle: number;
   isBot: boolean;
   x: number;
   y: number;
@@ -164,6 +186,7 @@ export interface ActorInfo {
   kills: number;
   streak: number;
   flags: number;
+  hasWorldSlash: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -203,14 +226,19 @@ class Actor implements SnapshotActorWrite, BotBody, BotTargetView {
   syncDeadline = 0;
   peakSpeed = 0;
   peakSpeedAt = -1e12;
+  cursorStyle = 0;
+  hasWorldSlash = false;
   conn: ClientConnection | null = null;
 
   constructor(
     readonly id: number,
-    readonly name: string,
+    public name: string,
     readonly colorIndex: number,
-    readonly isBot: boolean
-  ) {}
+    readonly isBot: boolean,
+    cursorStyle = 0
+  ) {
+    this.cursorStyle = cursorStyle;
+  }
 }
 
 export class ClientConnection {
@@ -382,6 +410,11 @@ export class PixelSlashServer {
   private readonly explodedStamp: Uint32Array;
   private explosionGen = 0;
 
+  // Map pickups (World Slash + Shield +150 HP)
+  private readonly pickupCount: number;
+  private readonly pickupActive: Uint8Array;
+  private readonly pickupRespawnAt: Float64Array;
+
   private readonly spawns: SpawnPoint[];
 
   // Scratch vectors (no allocation during hit tests)
@@ -400,7 +433,7 @@ export class PixelSlashServer {
 
   constructor(options: PixelSlashServerOptions = {}) {
     this.maxPlayers = Math.max(1, Math.min(MAX_PLAYERS, options.maxPlayers ?? MAX_PLAYERS));
-    this.enableBots = options.enableBots ?? true;
+    this.enableBots = options.enableBots ?? false;
     this.clock = options.clock ?? (() => performance.now());
     this.random = options.random ?? Math.random;
 
@@ -413,6 +446,10 @@ export class PixelSlashServer {
     this.explosionQueue = new Int32Array(this.blockCount + 1);
     this.explodedStamp = new Uint32Array(this.blockCount);
     for (let i = 0; i < this.blockCount; i++) this.blockHp[i] = arena.destructibles[i].maxHp;
+
+    this.pickupCount = arena.pickups.length;
+    this.pickupActive = new Uint8Array(this.pickupCount).fill(1);
+    this.pickupRespawnAt = new Float64Array(this.pickupCount);
 
     this.spawns = computeSafeSpawns();
     this.snapshotBuf = Buffer.alloc(SNAPSHOT_HEADER_BYTES + MAX_PLAYERS * SNAPSHOT_ENTRY_BYTES);
@@ -559,6 +596,7 @@ export class PixelSlashServer {
       id: a.id,
       name: a.name,
       colorIndex: a.colorIndex,
+      cursorStyle: a.cursorStyle,
       isBot: a.isBot,
       x: a.x,
       y: a.y,
@@ -568,7 +606,13 @@ export class PixelSlashServer {
       kills: a.kills,
       streak: a.streak,
       flags: a.flags,
+      hasWorldSlash: a.hasWorldSlash,
     };
+  }
+
+  getPickupState(id: number): { active: boolean; respawnAtMs: number } | null {
+    if (id < 0 || id >= this.pickupCount) return null;
+    return { active: this.pickupActive[id] !== 0, respawnAtMs: this.pickupRespawnAt[id] };
   }
 
   listActors(): ActorInfo[] {
@@ -644,6 +688,27 @@ export class PixelSlashServer {
     }
 
     switch (type) {
+      case MSG_JOIN: {
+        const msg = decodeJoin(new Uint8Array(data));
+        if (msg) {
+          const nextStyle = Math.max(0, Math.min(CURSOR_COSMETICS.length - 1, msg.colorIndex));
+          if (msg.name !== actor.name || nextStyle !== actor.cursorStyle) {
+            actor.name = msg.name;
+            actor.cursorStyle = nextStyle;
+            this.broadcast(
+              encodeRosterAdd({
+                id: actor.id,
+                colorIndex: actor.colorIndex,
+                isBot: false,
+                name: actor.name,
+                cursorStyle: actor.cursorStyle,
+              }),
+              actor
+            );
+          }
+        }
+        break;
+      }
       case MSG_STATE:
         this.handleState(conn, actor, data, now);
         break;
@@ -701,7 +766,8 @@ export class PixelSlashServer {
       return;
     }
 
-    const actor = new Actor(id, msg.name, msg.colorIndex, false);
+    const initialStyle = Math.max(0, Math.min(CURSOR_COSMETICS.length - 1, msg.colorIndex));
+    const actor = new Actor(id, msg.name, this.pickUniqueColorIndex(), false, initialStyle);
     actor.conn = conn;
     conn.actor = actor;
     this.humanCount++;
@@ -711,14 +777,39 @@ export class PixelSlashServer {
 
     this.sendTo(
       conn,
-      encodeWelcome({ selfId: id, serverTimeMs: now, tickHz: SERVER_TICK_HZ, arenaBlockCount: this.blockCount })
+      encodeWelcome({
+        selfId: id,
+        serverTimeMs: now,
+        tickHz: SERVER_TICK_HZ,
+        arenaBlockCount: this.blockCount,
+        colorIndex: actor.colorIndex,
+      })
     );
     this.sendTo(conn, this.encodeBlocksFull());
+    this.sendTo(conn, this.encodePickupsFull());
     for (const other of this.actorList) {
-      this.sendTo(conn, encodeRosterAdd({ id: other.id, colorIndex: other.colorIndex, isBot: other.isBot, name: other.name }));
+      this.sendTo(
+        conn,
+        encodeRosterAdd({
+          id: other.id,
+          colorIndex: other.colorIndex,
+          isBot: other.isBot,
+          name: other.name,
+          cursorStyle: other.cursorStyle,
+        })
+      );
     }
     this.addActor(actor);
-    this.broadcast(encodeRosterAdd({ id, colorIndex: actor.colorIndex, isBot: false, name: actor.name }), actor);
+    this.broadcast(
+      encodeRosterAdd({
+        id,
+        colorIndex: actor.colorIndex,
+        isBot: false,
+        name: actor.name,
+        cursorStyle: actor.cursorStyle,
+      }),
+      actor
+    );
   }
 
   private reject(conn: ClientConnection, code: number, reason: string): void {
@@ -748,14 +839,17 @@ export class PixelSlashServer {
     actor.pitch = Math.max(-Math.PI / 2, Math.min(Math.PI / 2, msg.pitch));
     if (actor.dead) return;
 
+    const streakTier = getKillstreakTier(actor.streak);
+    const speedMult = streakTier.speedMult;
+
     if (actor.syncPending) {
       const d = Math.hypot(x - actor.x, y - actor.y, z - actor.z);
       if (d > SYNC_ACCEPT_RADIUS && now < actor.syncDeadline) return; // stale pre-(re)spawn state
       actor.syncPending = false;
     } else if (actor.lastStateAt >= 0) {
-      // Generous speed envelope: real combos (dash-slide-wallkick, pads, slams) stay well inside.
+      // Generous speed envelope: real combos (dash-slide-wallkick, pads, slams) + killstreak speed stay well inside.
       const el = Math.min(1000, Math.max(16, now - actor.lastStateAt)) / 1000;
-      const maxH = MAX_HARD_SPEED * 1.35 * el + 3.5;
+      const maxH = MAX_HARD_SPEED * speedMult * 1.35 * el + 3.5;
       const dx = x - actor.x;
       const dz = z - actor.z;
       const dh = Math.hypot(dx, dz);
@@ -788,7 +882,7 @@ export class PixelSlashServer {
     else if (y < -40) y = -40;
 
     const hs = Math.hypot(vx, vz);
-    const maxHs = MAX_HARD_SPEED * 1.25;
+    const maxHs = MAX_HARD_SPEED * speedMult * 1.25;
     if (hs > maxHs) {
       vx *= maxHs / hs;
       vz *= maxHs / hs;
@@ -843,12 +937,19 @@ export class PixelSlashServer {
     const attacker = typeof attackerOrId === 'number' ? this.actors.get(attackerOrId) : attackerOrId;
     if (!attacker || attacker.dead) return false;
     if (!Number.isInteger(kind) || kind < 0 || kind > MAX_ATTACK_KIND) return false;
+    if (kind === AttackKind.WorldSlash && !attacker.hasWorldSlash) return false;
     const spec = ATTACK_SPECS[kind as AttackKind];
-    if (now - attacker.lastAttackAt[kind] < spec.cooldownMs - COOLDOWN_JITTER_MS) return false;
+    const streakTier = getKillstreakTier(attacker.streak);
+    const effectiveCooldown = spec.cooldownMs * streakTier.cooldownMult;
+    if (now - attacker.lastAttackAt[kind] < effectiveCooldown - COOLDOWN_JITTER_MS) return false;
     if (now - attacker.attackTimes[attacker.attackHead] < 1000) return false;
     attacker.lastAttackAt[kind] = now;
     attacker.attackTimes[attacker.attackHead] = now;
     attacker.attackHead = (attacker.attackHead + 1) % ATTACK_RATE_LIMIT;
+    if (kind === AttackKind.WorldSlash) {
+      attacker.hasWorldSlash = false;
+      attacker.motionFlags &= ~FLAG_WS_CHARGING;
+    }
 
     // --- Sanitize inputs against authoritative state
     if (!Number.isFinite(charge)) charge = 0;
@@ -867,7 +968,7 @@ export class PixelSlashServer {
 
     const curSpeed = Math.hypot(attacker.vx, attacker.vz);
     const recentPeak = now - attacker.peakSpeedAt < 700 ? attacker.peakSpeed : 0;
-    const allowedSpeed = Math.min(MAX_HARD_SPEED, Math.max(curSpeed, recentPeak) + 6);
+    const allowedSpeed = Math.min(MAX_HARD_SPEED * streakTier.speedMult, Math.max(curSpeed, recentPeak) + 6);
     if (!Number.isFinite(speed) || speed < 0) speed = 0;
     if (speed > allowedSpeed) speed = allowedSpeed;
 
@@ -909,15 +1010,18 @@ export class PixelSlashServer {
     }
 
     // --- Player hits
-    const baseDamage = computeAttackDamage(kind as AttackKind, speed, charge);
+    const isWorldSlash = kind === AttackKind.WorldSlash;
+    const baseDamage = isWorldSlash
+      ? spec.baseDamage
+      : computeAttackDamage(kind as AttackKind, speed, charge) * streakTier.damageMult;
     const isSphere = kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova;
     for (let i = 0; i < this.actorList.length; i++) {
       const t = this.actorList[i];
       if (t === attacker || t.dead) continue;
       const factor = this.evaluateTarget(t, kind, charge, speed, now);
       if (factor <= 0) continue;
-      // No slashing through walls: origin -> target chest must be clear of static solids.
-      if (!lineOfSightClear(ox, oy, oz, t.x, t.y + PLAYER_HEIGHT * 0.5, t.z)) continue;
+      // No slashing through walls (except World Slash, which cleaves the entire arena!).
+      if (!isWorldSlash && !lineOfSightClear(ox, oy, oz, t.x, t.y + PLAYER_HEIGHT * 0.5, t.z)) continue;
 
       const dmg = Math.max(1, Math.round(baseDamage * factor));
       // Knockback: radial for AoE, blend of swing direction and line-to-target otherwise.
@@ -958,7 +1062,7 @@ export class PixelSlashServer {
       this.blockBroken
     );
     if (hits.length > 0) {
-      let blockDmg = spec.blockDamage;
+      let blockDmg = spec.blockDamage * streakTier.damageMult;
       if (kind === AttackKind.FlashWave || kind === AttackKind.FlashSlam) blockDmg *= 1 + charge * 0.5;
       for (let i = 0; i < hits.length; i++) this.damageBlock(hits[i], blockDmg, attacker, now);
     }
@@ -1001,6 +1105,8 @@ export class PixelSlashServer {
         return evaluateSphereAoE(o, spec.radius * (1 + charge * 0.4), tp);
       case AttackKind.FlashNova:
         return evaluateSphereAoE(o, spec.radius, tp);
+      case AttackKind.WorldSlash:
+        return evaluateWorldSlashCorridor(o, d, spec.range, spec.radius, tp) ? 1 : 0;
       default: {
         const reach = 1 + Math.min(0.25, Math.max(0, (speed - 14) / 40) * 0.25);
         return evaluateMeleeArcHit(o, d, spec.range * reach, spec.coneDot, tp) ? 1 : 0;
@@ -1046,12 +1152,23 @@ export class PixelSlashServer {
 
   private killActor(victim: Actor, killer: Actor | null, kind: number, now: number): void {
     if (victim.dead) return;
+    const hadWorldSlash = victim.hasWorldSlash;
     victim.dead = true;
     victim.hp = 0;
     victim.streak = 0;
+    victim.hasWorldSlash = false;
     victim.motionFlags = 0;
     victim.vx = victim.vy = victim.vz = 0;
-    victim.respawnAt = now + RESPAWN_TIME_S * 1000;
+    const isPvpKill = Boolean(killer && killer !== victim);
+    victim.respawnAt = now + (isPvpKill ? RESPAWN_TIME_S : VOID_RESPAWN_TIME_S) * 1000;
+    if (hadWorldSlash) {
+      const arena = getArenaData();
+      for (let i = 0; i < arena.pickups.length; i++) {
+        if (arena.pickups[i].kind === PickupKind.WorldSlash && !this.pickupActive[i]) {
+          this.pickupRespawnAt[i] = Math.min(this.pickupRespawnAt[i], now + WORLD_SLASH_DROP_RESPAWN_MS);
+        }
+      }
+    }
     let killerId = victim.id;
     let killerStreak = 0;
     if (killer && killer !== victim) {
@@ -1059,6 +1176,10 @@ export class PixelSlashServer {
       killer.streak++;
       killerId = killer.id;
       killerStreak = killer.streak;
+      if (!killer.dead && killer.hp < MAX_HP) {
+        const tier = getKillstreakTier(killer.streak);
+        killer.hp = Math.min(MAX_HP, killer.hp + tier.killHealHp);
+      }
     }
     if (this.humanCount > 0) {
       this.broadcast(encodeKill({ killerId, victimId: victim.id, attackKind: kind, killerStreak }), null);
@@ -1080,6 +1201,53 @@ export class PixelSlashServer {
     const states: { hp: number; broken: boolean }[] = new Array(this.blockCount);
     for (let i = 0; i < this.blockCount; i++) states[i] = { hp: this.blockHp[i], broken: this.blockBroken[i] !== 0 };
     return encodeDestructiblesFull(states);
+  }
+
+  private encodePickupsFull(): Uint8Array {
+    const states: boolean[] = new Array(this.pickupCount);
+    for (let i = 0; i < this.pickupCount; i++) states[i] = this.pickupActive[i] !== 0;
+    return encodePickupsFull(states);
+  }
+
+  private processPickups(now: number): void {
+    const pickups = getArenaData().pickups;
+    for (let i = 0; i < pickups.length; i++) {
+      const p = pickups[i];
+      if (!this.pickupActive[i]) {
+        if (now >= this.pickupRespawnAt[i]) {
+          this.pickupActive[i] = 1;
+          if (this.humanCount > 0) this.broadcast(encodePickupUpdate({ pickupId: p.id, active: true }), null);
+        }
+        continue;
+      }
+
+      const maxR = p.radius + PLAYER_RADIUS;
+      const maxRSq = maxR * maxR;
+      for (let j = 0; j < this.actorList.length; j++) {
+        const a = this.actorList[j];
+        if (a.dead) continue;
+        const dx = a.x - p.x;
+        const dy = a.y + 0.9 - p.y;
+        const dz = a.z - p.z;
+        if (dx * dx + dz * dz > maxRSq || Math.abs(dy) > p.radius + 1.1) continue;
+
+        if (p.kind === PickupKind.WorldSlash) {
+          if (a.hasWorldSlash) continue;
+          a.hasWorldSlash = true;
+          this.pickupActive[i] = 0;
+          this.pickupRespawnAt[i] = now + WORLD_SLASH_RESPAWN_MS;
+          if (this.humanCount > 0) this.broadcast(encodePickupUpdate({ pickupId: p.id, active: false }), null);
+          break;
+        } else if (p.kind === PickupKind.Shield) {
+          if (a.hp >= MAX_OVERHEALTH_HP) continue;
+          a.hp = Math.min(MAX_OVERHEALTH_HP, a.hp + SHIELD_BONUS_HP);
+          this.pickupActive[i] = 0;
+          this.pickupRespawnAt[i] = now + SHIELD_RESPAWN_MS;
+          if (this.humanCount > 0) this.broadcast(encodePickupUpdate({ pickupId: p.id, active: false }), null);
+          break;
+        }
+      }
+    }
   }
 
   private broadcastBlock(id: number): void {
@@ -1224,6 +1392,24 @@ export class PixelSlashServer {
     if (a.isBot) this.bots.removeBot(a.id);
   }
 
+  private pickUniqueColorIndex(): number {
+    const n = CURSOR_COLORS.length;
+    const counts = new Uint16Array(n);
+    for (let i = 0; i < this.actorList.length; i++) {
+      const idx = this.actorList[i].colorIndex;
+      if (idx >= 0 && idx < n) counts[idx]++;
+    }
+    let minCount = counts[0];
+    for (let i = 1; i < n; i++) {
+      if (counts[i] < minCount) minCount = counts[i];
+    }
+    const candidates: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (counts[i] === minCount) candidates.push(i);
+    }
+    return candidates[Math.floor(this.random() * candidates.length) % candidates.length];
+  }
+
   private pickSpawn(self: Actor): SpawnPoint {
     let best = this.spawns[0];
     let bestScore = -Infinity;
@@ -1253,6 +1439,7 @@ export class PixelSlashServer {
     a.pitch = 0;
     a.hp = MAX_HP;
     a.dead = false;
+    a.hasWorldSlash = false;
     a.motionFlags = 0;
     a.lastAttackerId = 0;
     a.lastHitAt = -1e12;
@@ -1332,6 +1519,7 @@ export class PixelSlashServer {
     }
 
     this.processRegen(now);
+    this.processPickups(now);
 
     // History + broadcast flags
     for (let i = 0; i < list.length; i++) {
@@ -1343,7 +1531,11 @@ export class PixelSlashServer {
       a.hist[idx + 3] = now;
       a.histHead = a.histHead + 1 === HISTORY_TICKS ? 0 : a.histHead + 1;
       if (a.histCount < HISTORY_TICKS) a.histCount++;
-      a.flags = (a.motionFlags & MOTION_FLAGS_MASK) | (a.dead ? FLAG_DEAD : 0) | (a.isBot ? FLAG_BOT : 0);
+      a.flags =
+        (a.motionFlags & MOTION_FLAGS_MASK) |
+        (a.dead ? FLAG_DEAD : 0) |
+        (a.isBot ? FLAG_BOT : 0) |
+        (a.hasWorldSlash ? FLAG_WORLD_SLASH : 0);
     }
 
     if (this.humanCount > 0) this.broadcastSnapshot(now);

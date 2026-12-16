@@ -1,10 +1,12 @@
 import {
   ARENA_HALF_EXTENT,
   PLAYER_RADIUS,
+  PickupKind,
 } from './constants.js';
 
 export type SolidKind = 'floor' | 'wall' | 'wallrun' | 'platform' | 'pillar' | 'rail';
 export type DestructibleKind = 'crate' | 'glass' | 'pillar' | 'bridge' | 'core';
+export type AirOrbKind = 'jump' | 'dash' | 'boost';
 
 export interface SolidBox {
   readonly id: number;
@@ -63,12 +65,33 @@ export interface SpawnPoint {
   readonly yaw: number;
 }
 
+export interface PickupSpawn {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly radius: number;
+  readonly kind: PickupKind;
+}
+
+export interface AirOrb {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly radius: number;
+  readonly kind: AirOrbKind;
+  readonly color: number;
+}
+
 export interface ArenaData {
   readonly solids: readonly SolidBox[];
   readonly ramps: readonly Ramp[];
   readonly jumpPads: readonly JumpPad[];
   readonly destructibles: readonly DestructibleDef[];
   readonly spawns: readonly SpawnPoint[];
+  readonly pickups: readonly PickupSpawn[];
+  readonly airOrbs: readonly AirOrb[];
 }
 
 export interface Vec3Like {
@@ -97,11 +120,15 @@ function buildArenaData(): ArenaData {
   const ramps: Ramp[] = [];
   const jumpPads: JumpPad[] = [];
   const destructibles: DestructibleDef[] = [];
+  const pickups: PickupSpawn[] = [];
+  const airOrbs: AirOrb[] = [];
 
   let sId = 0;
   let rId = 0;
   let jId = 0;
   let dId = 0;
+  let pId = 0;
+  let oId = 0;
 
   const addBox = (
     x: number,
@@ -116,7 +143,7 @@ function buildArenaData(): ArenaData {
     solids.push({ id: sId++, x, y, z, hx, hy, hz, kind, neonColor });
   };
 
-  // Convenience: specify min/max coordinates
+  // Convenience: specify min/max coordinates (order-independent)
   const addBoxMinMax = (
     minX: number,
     minY: number,
@@ -127,13 +154,19 @@ function buildArenaData(): ArenaData {
     kind: SolidKind,
     neonColor = 0x00f5ff
   ) => {
+    const x0 = Math.min(minX, maxX);
+    const x1 = Math.max(minX, maxX);
+    const y0 = Math.min(minY, maxY);
+    const y1 = Math.max(minY, maxY);
+    const z0 = Math.min(minZ, maxZ);
+    const z1 = Math.max(minZ, maxZ);
     addBox(
-      (minX + maxX) * 0.5,
-      (minY + maxY) * 0.5,
-      (minZ + maxZ) * 0.5,
-      (maxX - minX) * 0.5,
-      (maxY - minY) * 0.5,
-      (maxZ - minZ) * 0.5,
+      (x0 + x1) * 0.5,
+      (y0 + y1) * 0.5,
+      (z0 + z1) * 0.5,
+      (x1 - x0) * 0.5,
+      (y1 - y0) * 0.5,
+      (z1 - z0) * 0.5,
       kind,
       neonColor
     );
@@ -150,23 +183,27 @@ function buildArenaData(): ArenaData {
     dirZ: number,
     neonColor = 0x00f5ff
   ) => {
-    const cx = (minX + maxX) * 0.5;
-    const cz = (minZ + maxZ) * 0.5;
-    const hx = (maxX - minX) * 0.5;
-    const hz = (maxZ - minZ) * 0.5;
-    const hy = (highY - lowY) * 0.5;
+    const x0 = Math.min(minX, maxX);
+    const x1 = Math.max(minX, maxX);
+    const z0 = Math.min(minZ, maxZ);
+    const z1 = Math.max(minZ, maxZ);
+    const cx = (x0 + x1) * 0.5;
+    const cz = (z0 + z1) * 0.5;
+    const hx = (x1 - x0) * 0.5;
+    const hz = (z1 - z0) * 0.5;
+    const hy = Math.abs(highY - lowY) * 0.5;
     ramps.push({
       id: rId++,
       x: cx,
-      y: lowY + hy,
+      y: Math.min(lowY, highY) + hy,
       z: cz,
       hx,
       hy,
       hz,
       dirX,
       dirZ,
-      lowY,
-      highY,
+      lowY: Math.min(lowY, highY),
+      highY: Math.max(lowY, highY),
       neonColor,
     });
   };
@@ -346,6 +383,21 @@ function buildArenaData(): ArenaData {
   addPad(-14, 0, -14, 2.0, 21.5, 11);
   addPad(14, 0, 14, 2.0, 21.5, 11);
 
+  // Mid-sky Floating Aerial Platforms (y = 16.5) & High Sky Wallrun Billboards (y = 14..21)
+  const skyPlatforms: [number, number, number, number][] = [
+    [-22, 16.5, 0, 0x00f5ff],
+    [22, 16.5, 0, 0xff2a85],
+    [0, 16.5, -22, 0xa855f7],
+    [0, 16.5, 22, 0x39ff14],
+  ];
+  for (const [sx, sy, sz, col] of skyPlatforms) {
+    addBox(sx, sy, sz, 2.3, 0.25, 2.3, 'platform', col);
+  }
+  addBoxMinMax(-18, 14.0, -13.8, -10, 21.0, -12.6, 'wallrun', 0x00f5ff);
+  addBoxMinMax(10, 14.0, 12.6, 18, 21.0, 13.8, 'wallrun', 0xff2a85);
+  addBoxMinMax(-13.8, 14.0, 10, -12.6, 21.0, 18, 'wallrun', 0xa855f7);
+  addBoxMinMax(12.6, 14.0, -18, 13.8, 21.0, -10, 'wallrun', 0x39ff14);
+
   // =========================================================================
   // DESTRUCTIBLE VOXEL STRUCTURES (~150 blocks, IDs 0..N-1)
   // =========================================================================
@@ -488,6 +540,55 @@ function buildArenaData(): ArenaData {
     addDestructible(ex, ey, ez, 0.85, 0.85, 0.85, 'core');
   }
 
+  // E. Additional Destructible Scenery along lanes & decks (IDs appended after 128)
+  const laneCrates: [number, number, number][] = [
+    [-20, 0.9, -6],
+    [-20, 0.9, 6],
+    [20, 0.9, -6],
+    [20, 0.9, 6],
+    [-6, 0.9, -20],
+    [6, 0.9, -20],
+    [-6, 0.9, 20],
+    [6, 0.9, 20],
+    [-3, 7.3, -34],
+    [3, 7.3, -34],
+    [-3, 7.3, 34],
+    [3, 7.3, 34],
+  ];
+  for (const [lx, ly, lz] of laneCrates) {
+    addDestructible(lx, ly, lz, 0.78, 0.78, 0.78, 'crate');
+  }
+
+  const outerGlass: [number, number, number, number, number, number][] = [
+    [-42, 1.6, 0, 0.3, 1.6, 2.4],
+    [42, 1.6, 0, 0.3, 1.6, 2.4],
+    [0, 1.6, -42, 2.4, 1.6, 0.3],
+    [0, 1.6, 42, 2.4, 1.6, 0.3],
+  ];
+  for (const [gx, gy, gz, hx, hy, hz] of outerGlass) {
+    addDestructible(gx, gy, gz, hx, hy, hz, 'glass');
+  }
+
+  const lanePillars: [number, number, number][] = [
+    [-42, 2.2, -16],
+    [-42, 2.2, 16],
+    [42, 2.2, -16],
+    [42, 2.2, 16],
+  ];
+  for (const [px, py, pz] of lanePillars) {
+    addDestructible(px, py, pz, 0.85, 2.2, 0.85, 'pillar');
+  }
+
+  const midCores: [number, number, number][] = [
+    [-21, 1.0, 0],
+    [21, 1.0, 0],
+    [0, 1.0, -21],
+    [0, 1.0, 21],
+  ];
+  for (const [mx, my, mz] of midCores) {
+    addDestructible(mx, my, mz, 0.85, 0.85, 0.85, 'core');
+  }
+
   // 7. 12 Well-Spaced Spawn Points facing toward center
   const rawSpawns: [number, number, number][] = [
     [-51, 0.2, -51],
@@ -511,7 +612,52 @@ function buildArenaData(): ArenaData {
     yaw: Math.atan2(x, z),
   }));
 
-  return { solids, ramps, jumpPads, destructibles, spawns };
+  // 8. Map Pickup Drops (World Slash Orb on high central halo shrine + 4 Shield +150HP drops)
+  const addPickup = (x: number, y: number, z: number, radius: number, kind: PickupKind) => {
+    pickups.push({ id: pId++, x, y, z, radius, kind });
+  };
+  addPickup(0, 15.6, 0, 2.1, PickupKind.WorldSlash);
+  addPickup(0, 7.6, -36.5, 1.8, PickupKind.Shield);
+  addPickup(0, 7.6, 36.5, 1.8, PickupKind.Shield);
+  addPickup(-36.5, 7.6, 0, 1.8, PickupKind.Shield);
+  addPickup(36.5, 7.6, 0, 1.8, PickupKind.Shield);
+
+  // 9. Intangible Geometry-Dash Style Aerial Orbs (jump / dash / boost chains)
+  const addAirOrb = (x: number, y: number, z: number, kind: AirOrbKind, radius = 2.4) => {
+    const color = kind === 'jump' ? 0xffe600 : kind === 'dash' ? 0x00f5ff : 0xff2a85;
+    airOrbs.push({ id: oId++, x, y, z, radius, kind, color });
+  };
+  // Inner radial ascent orbs leading from central ring up toward mid-sky platforms & World Slash shrine
+  addAirOrb(-11, 8.2, 0, 'jump');
+  addAirOrb(11, 8.2, 0, 'jump');
+  addAirOrb(0, 8.2, -11, 'jump');
+  addAirOrb(0, 8.2, 11, 'jump');
+
+  addAirOrb(-11, 14.5, 0, 'dash');
+  addAirOrb(11, 14.5, 0, 'dash');
+  addAirOrb(0, 14.5, -11, 'dash');
+  addAirOrb(0, 14.5, 11, 'dash');
+
+  // Diagonal sky-chain orbs linking corner upper decks (y=13) to central high halo
+  addAirOrb(-26, 15.0, -26, 'boost');
+  addAirOrb(26, 15.0, -26, 'boost');
+  addAirOrb(-26, 15.0, 26, 'boost');
+  addAirOrb(26, 15.0, 26, 'boost');
+
+  addAirOrb(-15, 18.5, -15, 'dash');
+  addAirOrb(15, 18.5, -15, 'dash');
+  addAirOrb(-15, 18.5, 15, 'dash');
+  addAirOrb(15, 18.5, 15, 'dash');
+
+  // Outer perimeter skyway ring orbs (chaining above wallrun billboards!)
+  addAirOrb(-30, 11.5, -35, 'jump');
+  addAirOrb(30, 11.5, -35, 'jump');
+  addAirOrb(-30, 11.5, 35, 'jump');
+  addAirOrb(30, 11.5, 35, 'jump');
+  addAirOrb(0, 21.5, -14, 'boost');
+  addAirOrb(0, 21.5, 14, 'boost');
+
+  return { solids, ramps, jumpPads, destructibles, spawns, pickups, airOrbs };
 }
 
 export function getArenaData(): ArenaData {
@@ -550,6 +696,21 @@ export function checkJumpPads(pos: Vec3Like, radius = PLAYER_RADIUS): JumpPad | 
     const maxR = pad.radius + radius * 0.5;
     if (dy <= 1.25 && dx * dx + dz * dz <= maxR * maxR) {
       return pad;
+    }
+  }
+  return null;
+}
+
+export function checkAirOrbs(pos: Vec3Like, radius = PLAYER_RADIUS): AirOrb | null {
+  const { airOrbs } = getArenaData();
+  for (let i = 0; i < airOrbs.length; i++) {
+    const orb = airOrbs[i];
+    const dx = pos.x - orb.x;
+    const dy = pos.y - orb.y;
+    const dz = pos.z - orb.z;
+    const maxR = orb.radius + radius;
+    if (dx * dx + dy * dy + dz * dz <= maxR * maxR) {
+      return orb;
     }
   }
   return null;
@@ -666,21 +827,26 @@ export function resolvePlayerCollisions(
       resolveBoxAABB(pos, vel, radius, height, d.x, d.y, d.z, d.hx, d.hy, d.hz, out);
     }
 
-    // Ramps
+    // Ramps (solid wedge: ride slope from top/low end, solid horizontal push-out on side/back walls)
+    const RAMP_MAX_STEP_UP = 0.52;
     for (let i = 0; i < arena.ramps.length; i++) {
       const r = arena.ramps[i];
-      const pad = radius * 0.45;
-      if (
-        pos.x < r.x - r.hx - pad ||
-        pos.x > r.x + r.hx + pad ||
-        pos.z < r.z - r.hz - pad ||
-        pos.z > r.z + r.hz + pad
-      ) {
+      const dx = pos.x - r.x;
+      const dz = pos.z - r.z;
+      const px = r.hx + radius - Math.abs(dx);
+      if (px <= 0) continue;
+      const pz = r.hz + radius - Math.abs(dz);
+      if (pz <= 0) continue;
+
+      const surfaceY = getRampSurfaceY(r, pos.x, pos.z);
+      if (pos.y + height <= r.lowY || pos.y > surfaceY + 0.2) {
         continue;
       }
 
-      const surfaceY = getRampSurfaceY(r, pos.x, pos.z);
-      if (pos.y <= surfaceY + 0.16 && pos.y >= r.lowY - 0.6 && vel.y <= 5.5) {
+      const pad = radius * 0.45;
+      const onFootprint = Math.abs(dx) <= r.hx + pad && Math.abs(dz) <= r.hz + pad;
+
+      if (onFootprint && pos.y >= surfaceY - RAMP_MAX_STEP_UP && pos.y <= surfaceY + 0.2 && vel.y <= 5.5) {
         pos.y = surfaceY;
         if (vel.y < 0) vel.y = 0;
         out.grounded = true;
@@ -692,21 +858,17 @@ export function resolvePlayerCollisions(
         out.rampNormalX = (-r.dirX * rise) / len;
         out.rampNormalY = runSpan / len;
         out.rampNormalZ = (-r.dirZ * rise) / len;
-      } else if (pos.y < surfaceY - 0.35 && pos.y + height > r.lowY) {
-        // Side / back wall push-out if walking under/into tall end of ramp
-        resolveBoxAABB(
-          pos,
-          vel,
-          radius,
-          height,
-          r.x,
-          (r.lowY + surfaceY) * 0.5,
-          r.z,
-          r.hx,
-          Math.max(0.1, (surfaceY - r.lowY) * 0.5),
-          r.hz,
-          out
-        );
+      } else if (pos.y < surfaceY - RAMP_MAX_STEP_UP && pos.y + height > r.lowY) {
+        // Strictly horizontal push-out against the solid vertical side/back walls under the ramp
+        if (px < pz) {
+          const sign = dx >= 0 ? 1 : -1;
+          pos.x += sign * px;
+          if (vel.x * sign < 0) vel.x = 0;
+        } else {
+          const sign = dz >= 0 ? 1 : -1;
+          pos.z += sign * pz;
+          if (vel.z * sign < 0) vel.z = 0;
+        }
       }
     }
   }
@@ -753,4 +915,233 @@ export function resolvePlayerCollisions(
   }
 
   return out;
+}
+
+export interface SurfaceRayHit {
+  x: number;
+  y: number;
+  z: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  dist: number;
+  destructibleId: number;
+}
+
+function rayAABBHit(
+  ox: number,
+  oy: number,
+  oz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  bx: number,
+  by: number,
+  bz: number,
+  hx: number,
+  hy: number,
+  hz: number,
+  maxDist: number
+): { dist: number; nx: number; ny: number; nz: number } | null {
+  let tmin = 0.04;
+  let tmax = maxDist;
+  let nx = 0;
+  let ny = 0;
+  let nz = 0;
+
+  // X slab
+  const minX = bx - hx;
+  const maxX = bx + hx;
+  if (Math.abs(dx) < 1e-8) {
+    if (ox < minX || ox > maxX) return null;
+  } else {
+    const inv = 1 / dx;
+    let t1 = (minX - ox) * inv;
+    let t2 = (maxX - ox) * inv;
+    let s = -1;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+      s = 1;
+    }
+    if (t1 > tmin) {
+      tmin = t1;
+      nx = s;
+      ny = 0;
+      nz = 0;
+    }
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return null;
+  }
+
+  // Y slab
+  const minY = by - hy;
+  const maxY = by + hy;
+  if (Math.abs(dy) < 1e-8) {
+    if (oy < minY || oy > maxY) return null;
+  } else {
+    const inv = 1 / dy;
+    let t1 = (minY - oy) * inv;
+    let t2 = (maxY - oy) * inv;
+    let s = -1;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+      s = 1;
+    }
+    if (t1 > tmin) {
+      tmin = t1;
+      nx = 0;
+      ny = s;
+      nz = 0;
+    }
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return null;
+  }
+
+  // Z slab
+  const minZ = bz - hz;
+  const maxZ = bz + hz;
+  if (Math.abs(dz) < 1e-8) {
+    if (oz < minZ || oz > maxZ) return null;
+  } else {
+    const inv = 1 / dz;
+    let t1 = (minZ - oz) * inv;
+    let t2 = (maxZ - oz) * inv;
+    let s = -1;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+      s = 1;
+    }
+    if (t1 > tmin) {
+      tmin = t1;
+      nx = 0;
+      ny = 0;
+      nz = s;
+    }
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return null;
+  }
+
+  if (nx === 0 && ny === 0 && nz === 0) return null;
+  return { dist: tmin, nx, ny, nz };
+}
+
+export function raycastArenaSurface(
+  origin: Vec3Like,
+  dir: Vec3Like,
+  maxDist: number,
+  brokenMask?: Uint8Array | readonly boolean[]
+): SurfaceRayHit | null {
+  const len = Math.hypot(dir.x, dir.y, dir.z);
+  if (len < 1e-6 || maxDist <= 0.05) return null;
+  const dx = dir.x / len;
+  const dy = dir.y / len;
+  const dz = dir.z / len;
+
+  const arena = getArenaData();
+  let bestDist = maxDist;
+  let bestHit: SurfaceRayHit | null = null;
+
+  for (let i = 0; i < arena.solids.length; i++) {
+    const b = arena.solids[i];
+    const h = rayAABBHit(origin.x, origin.y, origin.z, dx, dy, dz, b.x, b.y, b.z, b.hx, b.hy, b.hz, bestDist);
+    if (h && h.dist < bestDist) {
+      bestDist = h.dist;
+      bestHit = {
+        x: origin.x + dx * h.dist,
+        y: origin.y + dy * h.dist,
+        z: origin.z + dz * h.dist,
+        nx: h.nx,
+        ny: h.ny,
+        nz: h.nz,
+        dist: h.dist,
+        destructibleId: -1,
+      };
+    }
+  }
+
+  for (let i = 0; i < arena.destructibles.length; i++) {
+    if (brokenMask && brokenMask[i]) continue;
+    const d = arena.destructibles[i];
+    const h = rayAABBHit(origin.x, origin.y, origin.z, dx, dy, dz, d.x, d.y, d.z, d.hx, d.hy, d.hz, bestDist);
+    if (h && h.dist < bestDist) {
+      bestDist = h.dist;
+      bestHit = {
+        x: origin.x + dx * h.dist,
+        y: origin.y + dy * h.dist,
+        z: origin.z + dz * h.dist,
+        nx: h.nx,
+        ny: h.ny,
+        nz: h.nz,
+        dist: h.dist,
+        destructibleId: d.id,
+      };
+    }
+  }
+
+  // Ramp sloped surfaces
+  for (let i = 0; i < arena.ramps.length; i++) {
+    const r = arena.ramps[i];
+    const boxCheck = rayAABBHit(origin.x, origin.y, origin.z, dx, dy, dz, r.x, r.y, r.z, r.hx, r.hy, r.hz, bestDist);
+    if (!boxCheck) continue;
+
+    const alongX = Math.abs(r.dirX) > Math.abs(r.dirZ);
+    const span = (alongX ? r.hx : r.hz) * 2;
+    const rise = r.highY - r.lowY;
+    const nLen = Math.hypot(rise, span) || 1;
+    const rnx = (-r.dirX * rise) / nLen;
+    const rny = span / nLen;
+    const rnz = (-r.dirZ * rise) / nLen;
+
+    const denom = dx * rnx + dy * rny + dz * rnz;
+    if (Math.abs(denom) > 1e-6) {
+      const p0x = r.x;
+      const p0y = (r.lowY + r.highY) * 0.5;
+      const p0z = r.z;
+      const t = ((p0x - origin.x) * rnx + (p0y - origin.y) * rny + (p0z - origin.z) * rnz) / denom;
+      if (t >= 0.04 && t < bestDist) {
+        const hx = origin.x + dx * t;
+        const hz = origin.z + dz * t;
+        if (Math.abs(hx - r.x) <= r.hx + 0.05 && Math.abs(hz - r.z) <= r.hz + 0.05) {
+          bestDist = t;
+          bestHit = {
+            x: hx,
+            y: origin.y + dy * t,
+            z: hz,
+            nx: rnx,
+            ny: rny,
+            nz: rnz,
+            dist: t,
+            destructibleId: -1,
+          };
+          continue;
+        }
+      }
+    }
+    if (boxCheck.dist < bestDist) {
+      const bHitX = origin.x + dx * boxCheck.dist;
+      const bHitY = origin.y + dy * boxCheck.dist;
+      const bHitZ = origin.z + dz * boxCheck.dist;
+      if (bHitY <= getRampSurfaceY(r, bHitX, bHitZ) + 0.08) {
+        bestDist = boxCheck.dist;
+        bestHit = {
+          x: bHitX,
+          y: bHitY,
+          z: bHitZ,
+          nx: boxCheck.nx,
+          ny: boxCheck.ny,
+          nz: boxCheck.nz,
+          dist: boxCheck.dist,
+          destructibleId: -1,
+        };
+      }
+    }
+  }
+
+  return bestHit;
 }

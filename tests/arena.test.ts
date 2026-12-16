@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  checkAirOrbs,
   checkJumpPads,
   getArenaData,
   getRampSurfaceY,
   isWithinArenaBounds,
+  raycastArenaSurface,
   resolvePlayerCollisions,
 } from '../shared/arena.js';
 import { ARENA_HALF_EXTENT, PLAYER_HEIGHT, PLAYER_RADIUS } from '../shared/constants.js';
@@ -271,5 +273,107 @@ describe('arena: jump pads & bounds', () => {
     expect(isWithinArenaBounds(ARENA_HALF_EXTENT + 13, 0, 0)).toBe(false);
     expect(isWithinArenaBounds(0, -25, 0)).toBe(false);
     expect(isWithinArenaBounds(0, 70, 0)).toBe(false);
+  });
+
+  it('raycastArenaSurface hits floors, wallrun billboards, ramps, and skips broken destructibles', () => {
+    const floorHit = raycastArenaSurface({ x: 12, y: 5, z: -44 }, { x: 0, y: -1, z: 0 }, 20);
+    expect(floorHit).not.toBeNull();
+    expect(floorHit!.destructibleId).toBe(-1);
+    expect(floorHit!.y).toBeCloseTo(0, 4);
+    expect(floorHit!.ny).toBeCloseTo(1, 4);
+
+    // Inner wallrun billboard at x in [-21.5, -20.1], z in [-28, -12]
+    const wallHit = raycastArenaSurface({ x: -15, y: 4, z: -20 }, { x: -1, y: 0, z: 0 }, 15);
+    expect(wallHit).not.toBeNull();
+    expect(wallHit!.destructibleId).toBe(-1);
+    expect(wallHit!.x).toBeCloseTo(-20.1, 3);
+    expect(wallHit!.nx).toBeCloseTo(1, 4);
+
+    // Ramp check
+    const r = arena.ramps[0];
+    const rampHit = raycastArenaSurface({ x: r.x, y: r.highY + 0.4, z: r.z }, { x: 0, y: -1, z: 0 }, 5);
+    expect(rampHit).not.toBeNull();
+    expect(rampHit!.y).toBeCloseTo(getRampSurfaceY(r, r.x, r.z), 2);
+    expect(rampHit!.ny).toBeGreaterThan(0.5);
+
+    // Destructible block raycast vs brokenMask
+    const crateIdx = arena.destructibles.findIndex((d) => d.kind === 'crate' && d.y < 1.5);
+    const crate = arena.destructibles[crateIdx];
+    const mask = new Uint8Array(arena.destructibles.length);
+    const hit1 = raycastArenaSurface({ x: crate.x + 5, y: crate.y, z: crate.z }, { x: -1, y: 0, z: 0 }, 12, mask);
+    expect(hit1?.destructibleId).toBe(crate.id);
+
+    mask[crateIdx] = 1;
+    const hit2 = raycastArenaSurface({ x: crate.x + 5, y: crate.y, z: crate.z }, { x: -1, y: 0, z: 0 }, 12, mask);
+    expect(hit2?.destructibleId ?? -1).not.toBe(crate.id);
+  });
+
+  it('includes World Slash + Shield pickups and Geometry Dash air orbs', () => {
+    expect(arena.pickups.length).toBeGreaterThanOrEqual(5);
+    expect(arena.pickups.filter((p) => p.kind === 0)).toHaveLength(1);
+    expect(arena.pickups.filter((p) => p.kind === 1).length).toBeGreaterThanOrEqual(4);
+    expect(arena.airOrbs.length).toBeGreaterThanOrEqual(16);
+
+    const orb0 = arena.airOrbs[0];
+    expect(checkAirOrbs({ x: orb0.x, y: orb0.y, z: orb0.z })).toBe(orb0);
+    expect(checkAirOrbs({ x: orb0.x, y: orb0.y + 40, z: orb0.z })).toBeNull();
+  });
+
+  it('all solids, destructibles, and ramps have strictly positive half-extents', () => {
+    for (const s of arena.solids) {
+      expect(s.hx).toBeGreaterThan(0);
+      expect(s.hy).toBeGreaterThan(0);
+      expect(s.hz).toBeGreaterThan(0);
+    }
+    for (const d of arena.destructibles) {
+      expect(d.hx).toBeGreaterThan(0);
+      expect(d.hy).toBeGreaterThan(0);
+      expect(d.hz).toBeGreaterThan(0);
+    }
+    for (const r of arena.ramps) {
+      expect(r.hx).toBeGreaterThan(0);
+      expect(r.hy).toBeGreaterThan(0);
+      expect(r.hz).toBeGreaterThan(0);
+    }
+  });
+
+  it('blocks players horizontally on ramp back/side walls without teleporting to the top', () => {
+    // 1. Tall back wall of outer launch ramp (x in [18, 26], highY = 3.8 at x = 26)
+    const backPos = { x: 26.2, y: 0, z: 0 };
+    const backVel = { x: -10, y: 0, z: 0 };
+    resolvePlayerCollisions(backPos, backVel, PLAYER_RADIUS, PLAYER_HEIGHT);
+    expect(backPos.y).toBeCloseTo(0, 4);
+    expect(backPos.x).toBeGreaterThanOrEqual(26 + PLAYER_RADIUS - 1e-4);
+    expect(backVel.x).toBe(0);
+
+    // 2. Side wall under West corner ramp (x in [-28, -16], z in [-41.5, -34.5])
+    const westSidePos = { x: -22, y: 0, z: -34.2 };
+    const westSideVel = { x: 0, y: 0, z: -10 };
+    resolvePlayerCollisions(westSidePos, westSideVel, PLAYER_RADIUS, PLAYER_HEIGHT);
+    expect(westSidePos.y).toBeCloseTo(0, 4);
+    expect(westSidePos.z).toBeGreaterThanOrEqual(-34.5 + PLAYER_RADIUS - 1e-4);
+    expect(westSideVel.z).toBe(0);
+
+    // 3. Side wall under East corner ramp (x in [16, 28], z in [-41.5, -34.5] - previously had hx = -6)
+    const eastSidePos = { x: 22, y: 0, z: -34.2 };
+    const eastSideVel = { x: 0, y: 0, z: -10 };
+    resolvePlayerCollisions(eastSidePos, eastSideVel, PLAYER_RADIUS, PLAYER_HEIGHT);
+    expect(eastSidePos.y).toBeCloseTo(0, 4);
+    expect(eastSidePos.z).toBeGreaterThanOrEqual(-34.5 + PLAYER_RADIUS - 1e-4);
+    expect(eastSideVel.z).toBe(0);
+  });
+
+  it('smoothly climbs both West and East corner ramps from the low end', () => {
+    const westClimbPos = { x: -16.5, y: 0, z: -38 };
+    const westClimbVel = { x: -8, y: 0, z: 0 };
+    const westRes = resolvePlayerCollisions(westClimbPos, westClimbVel, PLAYER_RADIUS, PLAYER_HEIGHT);
+    expect(westRes.onRamp).toBe(true);
+    expect(westClimbPos.y).toBeGreaterThan(0.2);
+
+    const eastClimbPos = { x: 16.5, y: 0, z: -38 };
+    const eastClimbVel = { x: 8, y: 0, z: 0 };
+    const eastRes = resolvePlayerCollisions(eastClimbPos, eastClimbVel, PLAYER_RADIUS, PLAYER_HEIGHT);
+    expect(eastRes.onRamp).toBe(true);
+    expect(eastClimbPos.y).toBeGreaterThan(0.2);
   });
 });

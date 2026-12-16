@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { getArenaData } from '../../../shared/arena.js';
-import type { DestructibleDef, DestructibleKind, JumpPad, Ramp } from '../../../shared/arena.js';
+import type { AirOrb, DestructibleDef, DestructibleKind, JumpPad, PickupSpawn, Ramp } from '../../../shared/arena.js';
+import { PickupKind } from '../../../shared/constants.js';
 import {
   getCityGroundTexture,
   getConcreteTexture,
@@ -306,6 +307,69 @@ interface PadViz {
   topMat: THREE.MeshBasicMaterial;
 }
 
+interface PickupViz {
+  def: PickupSpawn;
+  root: THREE.Group;
+  /** everything visible while the pickup is available (scaled for the pop-in) */
+  live: THREE.Group;
+  /** translucent wireframe halo shown while waiting to respawn */
+  ghost: THREE.Group;
+  ghostMat: THREE.MeshBasicMaterial;
+  ghostRing: THREE.Mesh;
+  glow: THREE.Mesh;
+  core: THREE.Mesh;
+  ringA: THREE.Mesh;
+  ringB: THREE.Mesh;
+  orbiters: THREE.Object3D[];
+  beamMat: THREE.MeshBasicMaterial | null;
+  beam: THREE.Mesh | null;
+  glowMat: THREE.MeshBasicMaterial;
+  active: boolean;
+  pop: number;
+  seed: number;
+}
+
+interface OrbViz {
+  def: AirOrb;
+  root: THREE.Group;
+  ringA: THREE.Mesh;
+  ringB: THREE.Mesh;
+  core: THREE.Mesh;
+  halo: THREE.Mesh;
+  pipPivot: THREE.Group;
+  pips: THREE.Mesh[];
+  ringMat: THREE.MeshBasicMaterial;
+  coreMat: THREE.MeshBasicMaterial;
+  haloMat: THREE.MeshBasicMaterial;
+  pipMat: THREE.MeshBasicMaterial;
+  base: THREE.Color;
+  near: number;
+  seed: number;
+}
+
+function easeOutBack(t: number): number {
+  const c1 = 1.70158;
+  const c3 = c1 + 1;
+  const u = t - 1;
+  return 1 + c3 * u * u * u + c1 * u * u;
+}
+
+/** Open cylinder whose vertex colour fades from 1 (bottom) to ~0 (top): a sky beacon under additive blending. */
+function buildBeamGeo(rTop: number, rBottom: number, height: number): THREE.BufferGeometry {
+  const g = new THREE.CylinderGeometry(rTop, rBottom, height, 10, 6, true);
+  const pos = g.getAttribute('position');
+  const col = new Float32Array(pos.count * 3);
+  for (let i = 0; i < pos.count; i++) {
+    const t = (pos.getY(i) + height / 2) / height; // 0 bottom .. 1 top
+    const k = Math.pow(1 - t, 0.75);
+    col[i * 3] = k;
+    col[i * 3 + 1] = k;
+    col[i * 3 + 2] = k;
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return g;
+}
+
 export class ArenaBuilder {
   readonly group = new THREE.Group();
 
@@ -327,6 +391,10 @@ export class ArenaBuilder {
 
   // pads
   private readonly pads: PadViz[] = [];
+
+  // pickups + Geometry-Dash style intangible air orbs
+  private readonly pickups: PickupViz[] = [];
+  private readonly airOrbs: OrbViz[] = [];
 
   // destructibles
   private readonly defs: readonly DestructibleDef[];
@@ -421,6 +489,10 @@ export class ArenaBuilder {
 
     // ---------- jump pads ----------
     this.buildPads(arena.jumpPads);
+
+    // ---------- pickups + intangible air orbs ----------
+    this.buildPickups(arena.pickups);
+    this.buildAirOrbs(arena.airOrbs);
 
     // ---------- destructibles ----------
     this.defs = arena.destructibles;
@@ -594,6 +666,402 @@ export class ArenaBuilder {
   }
 
   // -------------------------------------------------------------------------
+  // Map pickups (World Slash void orb, Shield crystal)
+  // -------------------------------------------------------------------------
+
+  private glowMat(color: number, opacity: number, wire = false): THREE.MeshBasicMaterial {
+    const m = new THREE.MeshBasicMaterial({
+      color,
+      transparent: true,
+      opacity,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      wireframe: wire,
+      fog: false,
+    });
+    this.disposables.push(m);
+    return m;
+  }
+
+  private buildPickups(defs: readonly PickupSpawn[]): void {
+    const ico = new THREE.IcosahedronGeometry(1, 1);
+    const octa = new THREE.OctahedronGeometry(1, 0);
+    const torus = new THREE.TorusGeometry(1, 0.05, 5, 36);
+    const box = new THREE.BoxGeometry(1, 1, 1);
+    const wsBeam = buildBeamGeo(0.5, 1.0, 150);
+    const wsBeamCore = buildBeamGeo(0.14, 0.26, 150);
+    const shBeam = buildBeamGeo(0.22, 0.5, 9);
+    this.disposables.push(ico, octa, torus, box, wsBeam, wsBeamCore, shBeam);
+
+    for (const def of defs) {
+      const isWs = def.kind === PickupKind.WorldSlash;
+      const root = new THREE.Group();
+      root.position.set(def.x, def.y, def.z);
+      const live = new THREE.Group();
+      const ghost = new THREE.Group();
+      root.add(live, ghost);
+
+      let glow: THREE.Mesh;
+      let core: THREE.Mesh;
+      let ringA: THREE.Mesh;
+      let ringB: THREE.Mesh;
+      const orbiters: THREE.Object3D[] = [];
+      let beam: THREE.Mesh | null = null;
+      let beamMat: THREE.MeshBasicMaterial | null = null;
+      const glowMat = this.glowMat(isWs ? 0x9333ea : 0x00f5ff, isWs ? 0.6 : 0.62);
+      let ghostMat: THREE.MeshBasicMaterial;
+      let ghostRing: THREE.Mesh;
+
+      if (isWs) {
+        // perturbed void orb: dark core, glowing violet body, wire shell
+        const coreMat = new THREE.MeshBasicMaterial({ color: 0x12031f, fog: false });
+        const shellMat = this.glowMat(0xe879f9, 0.5, true);
+        this.disposables.push(coreMat);
+        core = new THREE.Mesh(ico, coreMat);
+        core.scale.setScalar(0.62);
+        glow = new THREE.Mesh(ico, glowMat);
+        glow.scale.setScalar(1.0);
+        const shell = new THREE.Mesh(ico, shellMat);
+        shell.scale.setScalar(1.28);
+        shell.userData.shell = true;
+        live.add(core, glow, shell);
+        orbiters.push(shell);
+        // jagged void shards
+        const shardMat = this.glowMat(0xc026d3, 0.92);
+        for (let k = 0; k < 8; k++) {
+          const sh = new THREE.Mesh(octa, shardMat);
+          sh.scale.set(0.1, 0.34, 0.1);
+          live.add(sh);
+          orbiters.push(sh);
+        }
+        // counter-rotating magenta distortion rings
+        const ringMatA = this.glowMat(0xf0abfc, 0.85);
+        const ringMatB = this.glowMat(0xe91ed4, 0.75);
+        ringA = new THREE.Mesh(torus, ringMatA);
+        ringA.scale.setScalar(1.55);
+        ringB = new THREE.Mesh(torus, ringMatB);
+        ringB.scale.setScalar(2.05);
+        live.add(ringA, ringB);
+        // sky beacon visible across the whole map
+        beamMat = new THREE.MeshBasicMaterial({
+          color: 0xa855f7,
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.4,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          fog: false,
+        });
+        const coreBeamMat = new THREE.MeshBasicMaterial({
+          color: 0xf5d0fe,
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.55,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          fog: false,
+        });
+        this.disposables.push(beamMat, coreBeamMat);
+        beam = new THREE.Mesh(wsBeam, beamMat);
+        beam.position.y = 75;
+        beam.frustumCulled = false;
+        beam.renderOrder = 2;
+        const beamCore = new THREE.Mesh(wsBeamCore, coreBeamMat);
+        beamCore.position.y = 75;
+        beamCore.frustumCulled = false;
+        beamCore.renderOrder = 2;
+        live.add(beam, beamCore);
+        ghostMat = this.glowMat(0xc026d3, 0.3, true);
+        const gh = new THREE.Mesh(ico, ghostMat);
+        gh.scale.setScalar(1.1);
+        ghost.add(gh);
+        ghostRing = new THREE.Mesh(torus, ghostMat);
+        ghostRing.scale.setScalar(1.7);
+        ghost.add(ghostRing);
+      } else {
+        // shield crystal: rotating cyan diamond with emerald heart + orbiting ring
+        const heartMat = new THREE.MeshBasicMaterial({ color: 0x34d399, fog: false });
+        this.disposables.push(heartMat);
+        core = new THREE.Mesh(octa, heartMat);
+        core.scale.set(0.26, 0.46, 0.26);
+        glow = new THREE.Mesh(octa, glowMat);
+        glow.scale.set(0.58, 0.92, 0.58);
+        const edges = new THREE.LineSegments(
+          new THREE.EdgesGeometry(octa),
+          new THREE.LineBasicMaterial({ color: 0xbffcff, transparent: true, opacity: 0.95, fog: false })
+        );
+        edges.scale.set(0.6, 0.95, 0.6);
+        this.disposables.push(edges.geometry, edges.material as THREE.Material);
+        live.add(core, glow, edges);
+        orbiters.push(edges);
+        const ringMatA = this.glowMat(0x34d399, 0.8);
+        ringA = new THREE.Mesh(torus, ringMatA);
+        ringA.scale.setScalar(1.1);
+        ringB = new THREE.Mesh(torus, this.glowMat(0x00f5ff, 0.55));
+        ringB.scale.setScalar(1.35);
+        live.add(ringA, ringB);
+        const pipMat = this.glowMat(0xaffff0, 0.95);
+        for (let k = 0; k < 4; k++) {
+          const pip = new THREE.Mesh(box, pipMat);
+          pip.scale.setScalar(0.11);
+          live.add(pip);
+          orbiters.push(pip);
+        }
+        beamMat = new THREE.MeshBasicMaterial({
+          color: 0x34f5d8,
+          vertexColors: true,
+          transparent: true,
+          opacity: 0.32,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          fog: false,
+        });
+        this.disposables.push(beamMat);
+        beam = new THREE.Mesh(shBeam, beamMat);
+        beam.position.y = 4.5 - 0.6;
+        beam.frustumCulled = false;
+        live.add(beam);
+        ghostMat = this.glowMat(0x00f5ff, 0.28, true);
+        const gh = new THREE.Mesh(octa, ghostMat);
+        gh.scale.set(0.65, 1.0, 0.65);
+        ghost.add(gh);
+        ghostRing = new THREE.Mesh(torus, ghostMat);
+        ghostRing.scale.setScalar(1.1);
+        ghost.add(ghostRing);
+      }
+      ringA.frustumCulled = false;
+      ringB.frustumCulled = false;
+      this.group.add(root);
+      this.pickups.push({
+        def,
+        root,
+        live,
+        ghost,
+        ghostMat,
+        ghostRing,
+        glow,
+        core,
+        ringA,
+        ringB,
+        orbiters,
+        beamMat,
+        beam,
+        glowMat,
+        active: true,
+        pop: 1,
+        seed: def.id * 1.93,
+      });
+    }
+  }
+
+  /** Pickup collected / respawned. Hides the orb while waiting (pulsing wireframe halo) and pops it back in smoothly. */
+  updatePickup(id: number, active: boolean): void {
+    const v = this.pickups[id];
+    if (!v || v.def.id !== id) return;
+    v.active = active;
+  }
+
+  /** Authoritative sync (join / full state): snaps without animation. */
+  syncAllPickups(states: readonly boolean[]): void {
+    const n = Math.min(states.length, this.pickups.length);
+    for (let i = 0; i < n; i++) {
+      const v = this.pickups[i];
+      v.active = states[i];
+      v.pop = states[i] ? 1 : 0;
+    }
+  }
+
+  private updatePickups(dt: number, t: number): void {
+    for (let i = 0; i < this.pickups.length; i++) {
+      const v = this.pickups[i];
+      const isWs = v.def.kind === PickupKind.WorldSlash;
+      if (v.active) v.pop = Math.min(1, v.pop + dt * 2.6);
+      else v.pop = Math.max(0, v.pop - dt * 9);
+      const es = v.active ? easeOutBack(v.pop) : v.pop;
+      const showLive = es > 0.004;
+      v.live.visible = showLive;
+      if (showLive) v.live.scale.setScalar(es);
+      const ghostOn = v.pop < 0.999;
+      v.ghost.visible = ghostOn;
+      const s = v.seed;
+      v.root.position.y = v.def.y + Math.sin(t * 1.5 + s) * 0.22;
+
+      if (ghostOn) {
+        const pulse = 0.5 + 0.5 * Math.sin(t * 4.2 + s);
+        v.ghostMat.opacity = (0.16 + 0.26 * pulse) * (1 - v.pop);
+        v.ghost.rotation.y = t * 0.7;
+        v.ghostRing.rotation.set(Math.PI / 2 + Math.sin(t * 1.3) * 0.3, 0, t * 1.1);
+        const gs = 1 + 0.08 * pulse + (v.active ? v.pop * 0.5 : 0);
+        v.ghost.scale.setScalar(gs);
+      }
+      if (!showLive) continue;
+
+      if (isWs) {
+        // perturbed void orb
+        v.glow.scale.set(
+          1.0 * (1 + 0.14 * Math.sin(t * 9 + s) + 0.05 * Math.sin(t * 23)),
+          1.0 * (1 + 0.14 * Math.sin(t * 7.3 + s + 1.3) + 0.05 * Math.sin(t * 19)),
+          1.0 * (1 + 0.14 * Math.sin(t * 8.1 + s + 2.1) + 0.05 * Math.sin(t * 29))
+        );
+        v.glow.rotation.set(t * 0.9, t * 1.3, t * 0.4);
+        v.glowMat.opacity = 0.5 + 0.18 * Math.sin(t * 6 + s);
+        v.core.rotation.set(-t * 1.1, t * 0.7, 0);
+        v.core.scale.setScalar(0.62 * (1 + 0.07 * Math.sin(t * 13)));
+        const shell = v.orbiters[0];
+        shell.rotation.set(t * 0.5, -t * 0.8, t * 0.3);
+        shell.scale.setScalar(1.28 + 0.1 * Math.sin(t * 5 + s));
+        for (let k = 1; k < v.orbiters.length; k++) {
+          const sh = v.orbiters[k];
+          const a = t * (1.25 + k * 0.08) + k * 0.7854;
+          const r = 1.55 + 0.28 * Math.sin(t * 3.1 + k) + 0.07 * Math.sin(t * 41 + k * 11);
+          sh.position.set(
+            Math.cos(a) * r + 0.05 * Math.sin(t * 37 + k),
+            Math.sin(t * 1.9 + k * 1.3) * 0.7 + 0.06 * Math.sin(t * 43 + k * 5),
+            Math.sin(a) * r + 0.05 * Math.cos(t * 31 + k)
+          );
+          sh.rotation.set(t * 3 + k, t * 2.2 + k * 2, k);
+          const ss = 0.85 + 0.4 * Math.sin(t * 6 + k * 2);
+          sh.scale.set(0.1 * ss, 0.34 * ss, 0.1 * ss);
+        }
+        v.ringA.rotation.set(1.15 + Math.sin(t * 0.7) * 0.25, 0, t * 1.5);
+        v.ringB.rotation.set(0.45 + Math.sin(t * 0.9 + 1) * 0.3, t * 0.4, -t * 2.1);
+        if (v.beamMat && v.beam) {
+          v.beamMat.opacity = 0.34 + 0.14 * Math.sin(t * 3.2 + s);
+          const bs = 1 + 0.12 * Math.sin(t * 5.3);
+          v.beam.scale.set(bs, 1, bs);
+        }
+      } else {
+        v.glow.rotation.y = t * 1.8;
+        v.core.rotation.y = -t * 2.4;
+        v.glowMat.opacity = 0.52 + 0.14 * Math.sin(t * 5 + s);
+        const edge = v.orbiters[0];
+        edge.rotation.y = t * 1.8;
+        v.ringA.rotation.set(Math.PI / 2 + 0.35, t * 1.2, 0);
+        v.ringB.rotation.set(Math.PI / 2 - 0.45, -t * 0.9, t * 0.5);
+        for (let k = 1; k < v.orbiters.length; k++) {
+          const a = t * 2.2 + (k - 1) * (Math.PI / 2);
+          v.orbiters[k].position.set(Math.cos(a) * 1.1, Math.sin(t * 2 + k) * 0.15, Math.sin(a) * 1.1);
+          v.orbiters[k].rotation.set(t * 2, t * 3, 0);
+        }
+        if (v.beamMat) v.beamMat.opacity = 0.26 + 0.1 * Math.sin(t * 4 + s);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Geometry-Dash style intangible air orbs (jump / dash / boost)
+  // -------------------------------------------------------------------------
+
+  private buildAirOrbs(defs: readonly AirOrb[]): void {
+    const torus = new THREE.TorusGeometry(1, 0.06, 5, 32);
+    const ico = new THREE.IcosahedronGeometry(1, 0);
+    const box = new THREE.BoxGeometry(1, 1, 1);
+    const cone = new THREE.ConeGeometry(0.5, 1, 4);
+    this.disposables.push(torus, ico, box, cone);
+    for (const def of defs) {
+      const base = new THREE.Color(def.color);
+      const mk = (op: number): THREE.MeshBasicMaterial => this.glowMat(def.color, op);
+      const ringMat = mk(0.6);
+      const coreMat = mk(0.95);
+      const haloMat = mk(0.28);
+      const pipMat = mk(0.95);
+      const root = new THREE.Group();
+      root.position.set(def.x, def.y, def.z);
+      const boost = def.kind === 'boost';
+      const ringA = new THREE.Mesh(torus, ringMat);
+      const ringB = new THREE.Mesh(torus, ringMat);
+      ringA.scale.setScalar(boost ? 1.5 : 1.25);
+      ringB.scale.setScalar(boost ? 1.12 : 0.9);
+      ringA.frustumCulled = false;
+      ringB.frustumCulled = false;
+      const core = new THREE.Mesh(ico, coreMat);
+      core.scale.setScalar(0.34);
+      const halo = new THREE.Mesh(ico, haloMat);
+      halo.scale.setScalar(0.62);
+      const pipPivot = new THREE.Group();
+      const pips: THREE.Mesh[] = [];
+      for (let k = 0; k < 4; k++) {
+        const isArrow = def.kind === 'dash' && k === 0;
+        const m = new THREE.Mesh(isArrow ? cone : box, pipMat);
+        if (isArrow) {
+          // directional arrow pip: nose tangent to the orbit (set per frame by the pivot rotation)
+          m.scale.set(0.3, 0.46, 0.3);
+          m.rotation.x = -Math.PI / 2;
+        } else {
+          m.scale.setScalar(boost ? 0.15 : 0.12);
+        }
+        m.position.set(boost ? 1.5 : 1.25, 0, 0);
+        const holder = new THREE.Group();
+        holder.rotation.y = (k / 4) * Math.PI * 2;
+        holder.add(m);
+        pipPivot.add(holder);
+        pips.push(m);
+      }
+      root.add(ringA, ringB, halo, core, pipPivot);
+      this.group.add(root);
+      this.airOrbs.push({
+        def,
+        root,
+        ringA,
+        ringB,
+        core,
+        halo,
+        pipPivot,
+        pips,
+        ringMat,
+        coreMat,
+        haloMat,
+        pipMat,
+        base,
+        near: 0,
+        seed: def.id * 0.77,
+      });
+    }
+  }
+
+  private updateAirOrbs(dt: number, t: number, cam: THREE.Vector3): void {
+    const kn = 1 - Math.exp(-9 * dt);
+    for (let i = 0; i < this.airOrbs.length; i++) {
+      const v = this.airOrbs[i];
+      const d = v.def;
+      const dx = cam.x - d.x;
+      const dy = cam.y - d.y;
+      const dz = cam.z - d.z;
+      const rr = d.radius + 1.5;
+      const target = dx * dx + dy * dy + dz * dz <= rr * rr ? 1 : 0;
+      v.near += (target - v.near) * kn;
+      const n = v.near;
+      const s = v.seed;
+      const pulse = 0.5 + 0.5 * Math.sin(t * 4.5 + s);
+      const sc = 1 + 0.26 * n + 0.04 * pulse;
+      v.root.scale.setScalar(sc);
+      v.root.position.y = d.y + Math.sin(t * 1.4 + s) * 0.12;
+      const boost = d.kind === 'boost';
+      const spin = boost ? 1.6 : 1.2;
+      v.ringA.rotation.set(t * spin + s, t * 0.8, 0);
+      v.ringB.rotation.set(Math.PI / 2 + Math.sin(t * 0.9 + s) * 0.4, -t * spin * 1.3, t * 0.7);
+      v.core.rotation.set(t * 1.7, t * 2.3, 0);
+      v.core.scale.setScalar(0.34 * (1 + 0.18 * pulse + 0.25 * n));
+      v.halo.rotation.set(-t, t * 0.6, 0);
+      v.halo.scale.setScalar(0.62 * (1 + 0.12 * pulse + 0.35 * n));
+      v.pipPivot.rotation.set(Math.sin(t * 0.6 + s) * 0.35, t * (boost ? 2.2 : 1.7) * (v.def.kind === 'dash' ? 1 : -1), 0);
+      v.ringMat.opacity = 0.5 + 0.12 * pulse + 0.38 * n;
+      v.haloMat.opacity = 0.2 + 0.1 * pulse + 0.35 * n;
+      v.coreMat.opacity = 0.8 + 0.2 * n;
+      v.pipMat.opacity = 0.75 + 0.25 * n;
+      const bright = 1 + 0.9 * n + 0.15 * pulse;
+      v.coreMat.color.copy(v.base).lerp(this.tmpWhite, 0.25 + 0.5 * n).multiplyScalar(bright);
+      v.ringMat.color.copy(v.base).multiplyScalar(1 + 0.6 * n);
+    }
+  }
+
+  private readonly tmpWhite = new THREE.Color(1, 1, 1);
+
+  // -------------------------------------------------------------------------
   // Destructibles
   // -------------------------------------------------------------------------
 
@@ -657,6 +1125,11 @@ export class ArenaBuilder {
     }
   }
 
+  /** Live per-block broken flags (1 = broken); pass to raycastArenaSurface as its brokenMask. */
+  get brokenMask(): Uint8Array {
+    return this.broken;
+  }
+
   updateDestructible(id: number, hp: number, maxHp: number, broken: boolean, regenPct: number): void {
     if (id < 0 || id >= this.defs.length) return;
     if (hp < this.lastHp[id] - 0.01 && !broken) this.flash[id] = 1;
@@ -693,6 +1166,9 @@ export class ArenaBuilder {
     let r = 1;
     let gc = 1;
     let b = 1;
+    let shX = 0;
+    let shY = 0;
+    let shZ = 0;
     if (broken) {
       if (regen > 0) {
         // rising holographic re-materialisation
@@ -710,6 +1186,20 @@ export class ArenaBuilder {
       r = 1 + dmg * 0.55 + f * 0.9;
       gc = 1 - dmg * 0.38 + f * 0.7;
       b = 1 - dmg * 0.42 + f * 0.7;
+      if (dmg > 0.001) {
+        // molten crack glow: orange/red pulse that quickens and brightens as the block nears collapse
+        const pulse = 0.5 + 0.5 * Math.sin(t * (5 + dmg * 11) + id * 2.3);
+        const heat = dmg * (0.45 + 0.75 * pulse) + f * 0.35;
+        r += heat * 0.95;
+        gc += heat * 0.22 - dmg * 0.18;
+        b -= heat * 0.28;
+        // micro impact shake, decays with the hit flash
+        if (f > 0.01) {
+          shX = Math.sin(t * 91 + id * 7.1) * f * 0.045;
+          shZ = Math.cos(t * 83 + id * 3.7) * f * 0.045;
+          shY = Math.sin(t * 77 + id * 5.3) * f * 0.02;
+        }
+      }
       if (this.isCore[id] === 1) {
         const pulse = 0.78 + 0.42 * Math.sin(t * 7 + id * 1.7);
         const m = 0.5 + 0.5 * Math.sin(t * 9 + id);
@@ -721,7 +1211,7 @@ export class ArenaBuilder {
     }
 
     const sy = s;
-    this.tmpP.set(d.x, d.y - d.hy * (1 - sy), d.z);
+    this.tmpP.set(d.x + shX, d.y - d.hy * (1 - sy) + shY, d.z + shZ);
     this.tmpS.set(s, sy, s);
     this.tmpM.compose(this.tmpP, this.tmpQ, this.tmpS);
     g.mesh.setMatrixAt(slot, this.tmpM);
@@ -918,6 +1408,10 @@ export class ArenaBuilder {
     for (const t of this.wallrunTex) t.offset.x = -((nowSec * 0.35) % 1);
     for (const t of this.rampTex) t.offset.y = -((nowSec * 0.55) % 1);
 
+    // pickups (void orb / shield crystal) + air orbs
+    this.updatePickups(dt, nowSec);
+    this.updateAirOrbs(dt, nowSec, camPos);
+
     // jump pads: pulsing top + rising holographic rings
     for (let i = 0; i < this.pads.length; i++) {
       const v = this.pads[i];
@@ -960,6 +1454,7 @@ export class ArenaBuilder {
         this.dirty[id] = 1;
       }
       if (this.isCore[id] === 1 && this.broken[id] === 0) this.dirty[id] = 1;
+      else if (this.broken[id] === 0 && this.hpRatio[id] < 1) this.dirty[id] = 1; // damaged: pulsing crack glow
       else if (this.broken[id] === 1 && this.regen[id] > 0) this.dirty[id] = 1;
     }
     this.flushDestructibles(false);

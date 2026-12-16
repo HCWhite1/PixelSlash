@@ -61,14 +61,16 @@
 
 .ps-menu-card {
   position: relative;
-  width: min(560px, 94vw);
+  width: min(620px, 94vw);
+  max-height: 92vh;
+  overflow-y: auto;
   background: var(--ps-panel-strong);
   border: 2px solid var(--ps-cyan);
   box-shadow:
     0 0 0 2px #05060f,
     0 0 36px rgba(0, 245, 255, 0.24),
     inset 0 0 24px rgba(0, 245, 255, 0.07);
-  padding: 24px 26px 22px;
+  padding: 20px 24px 18px;
 }
 
 .ps-menu-card::before,
@@ -216,29 +218,53 @@
   box-shadow: 0 0 12px rgba(0, 245, 255, 0.3);
 }
 
-.ps-swatches {
-  display: flex;
-  gap: 6px;
+.ps-color-chip {
+  display: inline-flex;
   align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  background: rgba(5, 8, 20, 0.92);
+  border: 2px solid var(--ps-accent);
+  box-shadow: 0 0 12px rgba(0, 245, 255, 0.18), inset 0 0 12px rgba(0, 245, 255, 0.08);
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: var(--ps-text);
+  white-space: nowrap;
 }
 
-.ps-swatch {
-  width: 24px;
-  height: 24px;
-  border: 2px solid rgba(255, 255, 255, 0.25);
-  cursor: pointer;
-  padding: 0;
-  transition: transform 0.08s ease, box-shadow 0.12s ease;
+.ps-color-chip.is-pending {
+  border-color: rgba(148, 163, 184, 0.35);
+  box-shadow: none;
+  color: var(--ps-muted);
 }
 
-.ps-swatch:hover {
-  transform: scale(1.12);
+.ps-color-chip-dot {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  background: var(--ps-accent);
+  border: 1px solid #ffffff;
+  box-shadow: 0 0 10px var(--ps-accent);
 }
 
-.ps-swatch.is-active {
-  border-color: #ffffff;
-  transform: scale(1.16);
-  box-shadow: 0 0 0 2px #05060f, 0 0 12px currentColor;
+.ps-color-chip.is-pending .ps-color-chip-dot {
+  background: var(--ps-muted);
+  box-shadow: none;
+  opacity: 0.6;
+}
+
+.ps-settings-color-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 2px solid var(--ps-accent);
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  color: var(--ps-text);
 }
 
 .ps-controls-grid {
@@ -610,6 +636,7 @@
 }
 
 .ps-hp-track {
+  position: relative;
   height: 12px;
   background: rgba(15, 23, 42, 0.9);
   border: 2px solid rgba(255, 255, 255, 0.22);
@@ -621,6 +648,28 @@
   width: 100%;
   background: linear-gradient(90deg, #00f5ff 0%, #39ff14 100%);
   transition: width 0.08s linear;
+}
+
+.ps-shield-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 0%;
+  background: linear-gradient(90deg, rgba(0, 245, 255, 0.85) 0%, #7dd3fc 55%, #ffffff 100%);
+  box-shadow: 0 0 12px #00f5ff, inset 0 0 6px #ffffff;
+  transition: width 0.08s linear;
+  pointer-events: none;
+}
+
+.ps-panel-box.is-shielded {
+  border-color: var(--ps-cyan);
+  box-shadow: 0 0 20px rgba(0, 245, 255, 0.52), inset 0 0 14px rgba(0, 245, 255, 0.16);
+}
+
+.ps-shield-badge {
+  color: var(--ps-cyan);
+  text-shadow: 0 0 8px var(--ps-cyan);
 }
 
 .ps-panel-box.is-low-hp {
@@ -653,6 +702,16 @@
   background: var(--ps-cyan);
   border-color: #ffffff;
   box-shadow: 0 0 8px var(--ps-cyan);
+}
+
+.ps-dash-pip.is-bonus {
+  border-color: rgba(255, 184, 0, 0.55);
+}
+
+.ps-dash-pip.is-bonus.is-ready {
+  background: linear-gradient(90deg, var(--ps-gold), #ff6b00);
+  border-color: #ffffff;
+  box-shadow: 0 0 10px var(--ps-gold);
 }
 
 .ps-dash-recharge-track {
@@ -942,6 +1001,359 @@
 }
 
 /* ============================================================
+   KILLSTREAK FLAME BORDER PULSE, HUD BADGE & TOP BANNER
+   ============================================================ */
+@keyframes ps-flame-pulse {
+  0%, 100% {
+    opacity: 0.62;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.ps-flame-vignette {
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.ps-flame-vignette.is-flame-1 {
+  opacity: 1;
+  box-shadow:
+    inset 0 0 26px rgba(255, 184, 0, 0.28),
+    inset 0 0 64px rgba(255, 107, 0, 0.14);
+  animation: ps-flame-pulse 1.8s ease-in-out infinite;
+}
+
+.ps-flame-vignette.is-flame-2 {
+  opacity: 1;
+  box-shadow:
+    inset 0 0 34px rgba(255, 107, 0, 0.38),
+    inset 0 0 84px rgba(255, 42, 85, 0.2);
+  animation: ps-flame-pulse 1.35s ease-in-out infinite;
+}
+
+.ps-flame-vignette.is-flame-3 {
+  opacity: 1;
+  box-shadow:
+    inset 0 0 42px rgba(255, 42, 85, 0.48),
+    inset 0 0 104px rgba(255, 107, 0, 0.28);
+  animation: ps-flame-pulse 0.95s ease-in-out infinite;
+}
+
+.ps-flame-vignette.is-flame-4 {
+  opacity: 1;
+  box-shadow:
+    inset 0 0 48px rgba(0, 245, 255, 0.5),
+    inset 0 0 112px rgba(255, 42, 133, 0.32);
+  animation: ps-flame-pulse 0.75s ease-in-out infinite;
+}
+
+.ps-streak-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 9px;
+  background: rgba(8, 12, 28, 0.84);
+  border: 2px solid var(--ps-gold);
+  border-left-width: 4px;
+  box-shadow: 0 0 14px rgba(255, 107, 0, 0.28);
+}
+
+.ps-streak-title {
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  letter-spacing: 0.8px;
+  text-shadow: 0 0 10px currentColor;
+}
+
+.ps-streak-bonuses {
+  font-family: var(--font-pixel);
+  font-size: 8px;
+  color: #e2e8f0;
+  letter-spacing: 0.5px;
+}
+
+@keyframes ps-banner-pop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -18px) scale(0.86);
+  }
+  18% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1.04);
+  }
+  30% {
+    transform: translate(-50%, 0) scale(1);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.ps-streak-banner {
+  position: fixed;
+  top: 22px;
+  left: 50%;
+  transform: translate(-50%, -18px);
+  z-index: 18;
+  pointer-events: none;
+  text-align: center;
+  padding: 10px 22px;
+  background: rgba(6, 9, 22, 0.9);
+  border: 2px solid currentColor;
+  box-shadow:
+    0 0 0 2px #05060f,
+    0 0 28px currentColor;
+  opacity: 0;
+  transition: opacity 0.22s ease;
+}
+
+.ps-streak-banner.is-visible {
+  opacity: 1;
+  animation: ps-banner-pop 0.34s cubic-bezier(0.2, 0.9, 0.3, 1) forwards;
+}
+
+.ps-streak-banner-label {
+  font-family: var(--font-pixel);
+  font-size: clamp(14px, 2.2vw, 20px);
+  letter-spacing: 1.5px;
+  text-shadow: 2px 2px 0 rgba(0, 0, 0, 0.9), 0 0 16px currentColor;
+}
+
+.ps-streak-banner-sub {
+  margin-top: 4px;
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: #f8fafc;
+}
+
+/* ============================================================
+   CYBERPUNK CRT 5-SECOND KILLCAM OVERLAY
+   ============================================================ */
+@keyframes ps-rec-blink {
+  0%, 49% {
+    opacity: 1;
+  }
+  50%, 100% {
+    opacity: 0.22;
+  }
+}
+
+@keyframes ps-slowmo-pulse {
+  0%, 100% {
+    box-shadow: 0 0 10px rgba(255, 42, 133, 0.7);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow: 0 0 20px rgba(0, 245, 255, 0.85);
+    transform: scale(1.04);
+  }
+}
+
+.ps-killcam-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 24;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+
+.ps-killcam-overlay.is-slowmo {
+  box-shadow:
+    inset 0 0 42px rgba(255, 42, 133, 0.32),
+    inset 0 0 90px rgba(0, 245, 255, 0.16);
+}
+
+.ps-kc-bracket {
+  position: fixed;
+  width: 28px;
+  height: 28px;
+  border: 3px solid rgba(0, 245, 255, 0.72);
+  pointer-events: none;
+  box-shadow: 0 0 10px rgba(0, 245, 255, 0.35);
+}
+
+.ps-killcam-overlay.is-slowmo .ps-kc-bracket {
+  border-color: var(--ps-magenta);
+  box-shadow: 0 0 14px rgba(255, 42, 133, 0.65);
+}
+
+.ps-kc-bracket.tl {
+  top: 66px;
+  left: 22px;
+  border-right: none;
+  border-bottom: none;
+}
+
+.ps-kc-bracket.tr {
+  top: 66px;
+  right: 22px;
+  border-left: none;
+  border-bottom: none;
+}
+
+.ps-kc-bracket.bl {
+  bottom: 94px;
+  left: 22px;
+  border-right: none;
+  border-top: none;
+}
+
+.ps-kc-bracket.br {
+  bottom: 94px;
+  right: 22px;
+  border-left: none;
+  border-top: none;
+}
+
+.ps-kc-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 24px;
+  background: linear-gradient(to bottom, rgba(4, 6, 16, 0.92) 0%, rgba(4, 6, 16, 0.64) 75%, rgba(4, 6, 16, 0) 100%);
+  border-bottom: 1px solid rgba(0, 245, 255, 0.25);
+}
+
+.ps-kc-top-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ps-kc-rec {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 11px;
+  background: rgba(15, 23, 42, 0.85);
+  border: 2px solid var(--ps-magenta);
+  font-family: var(--font-pixel);
+  font-size: 11px;
+  letter-spacing: 1.5px;
+  color: #ffffff;
+  text-shadow: 0 0 10px var(--ps-magenta);
+}
+
+.ps-kc-rec.is-live {
+  border-color: var(--ps-cyan);
+  text-shadow: 0 0 10px var(--ps-cyan);
+}
+
+.ps-kc-rec-dot {
+  width: 9px;
+  height: 9px;
+  background: #ff2a55;
+  box-shadow: 0 0 10px #ff2a55;
+  animation: ps-rec-blink 0.9s linear infinite;
+}
+
+.ps-kc-rec.is-live .ps-kc-rec-dot {
+  background: var(--ps-cyan);
+  box-shadow: 0 0 10px var(--ps-cyan);
+}
+
+.ps-kc-slowmo {
+  padding: 5px 11px;
+  background: rgba(255, 42, 133, 0.22);
+  border: 2px solid var(--ps-gold);
+  color: var(--ps-gold);
+  font-family: var(--font-pixel);
+  font-size: 11px;
+  letter-spacing: 1.5px;
+  text-shadow: 0 0 10px var(--ps-gold);
+  animation: ps-slowmo-pulse 0.65s ease-in-out infinite;
+}
+
+.ps-kc-cam-tag {
+  font-family: var(--font-pixel);
+  font-size: 9px;
+  letter-spacing: 1.2px;
+  color: var(--ps-muted);
+}
+
+.ps-kc-bottom-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 24px 16px;
+  background: linear-gradient(to top, rgba(4, 6, 16, 0.94) 0%, rgba(4, 6, 16, 0.72) 78%, rgba(4, 6, 16, 0) 100%);
+  border-top: 1px solid rgba(255, 42, 133, 0.35);
+}
+
+.ps-kc-killer-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-family: var(--font-pixel);
+  font-size: clamp(12px, 1.8vw, 15px);
+  letter-spacing: 1px;
+  color: #e2e8f0;
+}
+
+.ps-kc-verb {
+  color: var(--ps-muted);
+  font-size: 11px;
+}
+
+.ps-kc-killer-name {
+  font-size: clamp(14px, 2.2vw, 18px);
+  text-shadow: 0 0 14px currentColor;
+}
+
+.ps-kc-streak-tag {
+  padding: 3px 8px;
+  background: rgba(255, 107, 0, 0.2);
+  border: 2px solid currentColor;
+  font-size: 10px;
+  letter-spacing: 1px;
+  text-shadow: 0 0 8px currentColor;
+}
+
+.ps-kc-timer-wrap {
+  width: min(460px, 88vw);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ps-kc-progress-track {
+  height: 7px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 2px solid rgba(0, 245, 255, 0.45);
+  overflow: hidden;
+}
+
+.ps-kc-progress-fill {
+  height: 100%;
+  width: 100%;
+  background: linear-gradient(90deg, var(--ps-magenta), var(--ps-cyan));
+  box-shadow: 0 0 10px rgba(0, 245, 255, 0.6);
+}
+
+.ps-kc-timer {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: var(--ps-cyan);
+}
+
+/* ============================================================
    DEATH OVERLAY
    ============================================================ */
 .ps-death-overlay {
@@ -1013,11 +1425,13 @@
 }
 
 .ps-settings-card {
-  width: min(440px, 92vw);
+  width: min(540px, 94vw);
+  max-height: 92vh;
+  overflow-y: auto;
   background: var(--ps-panel-strong);
   border: 2px solid var(--ps-cyan);
   box-shadow: 0 0 32px rgba(0, 245, 255, 0.28);
-  padding: 20px 22px;
+  padding: 18px 20px;
 }
 
 .ps-settings-title {
@@ -1099,6 +1513,9 @@
   .ps-field-row {
     grid-template-columns: 1fr;
   }
+  .ps-shop-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .ps-bottom-left {
     width: 210px;
     left: 10px;
@@ -1109,4 +1526,313 @@
     right: 10px;
     top: 10px;
   }
+}
+
+/* ============================================================
+   WORLD SLASH ORB BANNER, BIG CHARGE RING & VIGNETTE
+   ============================================================ */
+@keyframes ps-ws-pulse {
+  0%, 100% {
+    box-shadow: 0 0 12px rgba(168, 85, 247, 0.55), inset 0 0 10px rgba(232, 121, 249, 0.18);
+  }
+  50% {
+    box-shadow: 0 0 26px rgba(232, 121, 249, 0.9), inset 0 0 18px rgba(255, 42, 133, 0.32);
+  }
+}
+
+.ps-ws-vignette {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow:
+    inset 0 0 60px rgba(168, 85, 247, 0.65),
+    inset 0 0 140px rgba(255, 42, 133, 0.35);
+  transition: opacity 0.08s linear;
+}
+
+.ps-ws-charge-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 120px;
+  height: 120px;
+  transform: translate(-50%, -50%) rotate(-90deg);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease;
+}
+
+.ps-ws-charge-ring.is-charging {
+  opacity: 1;
+}
+
+.ps-ws-charge-bg {
+  fill: none;
+  stroke: rgba(168, 85, 247, 0.24);
+  stroke-width: 4.5;
+}
+
+.ps-ws-charge-fg {
+  fill: none;
+  stroke: #c084fc;
+  stroke-width: 5.5;
+  stroke-linecap: butt;
+  stroke-dasharray: 326.73;
+  stroke-dashoffset: 326.73;
+  filter: drop-shadow(0 0 10px #a855f7) drop-shadow(0 0 18px #ff2a85);
+}
+
+.ps-ws-charge-ring.is-ready .ps-ws-charge-fg {
+  stroke: #ffffff;
+  filter: drop-shadow(0 0 12px #e879f9) drop-shadow(0 0 26px #ffffff);
+}
+
+.ps-ws-reticle-cue {
+  position: fixed;
+  top: calc(50% + 72px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  background: rgba(12, 6, 26, 0.9);
+  border: 2px solid var(--ps-violet);
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  letter-spacing: 1px;
+  color: #e9d5ff;
+  text-shadow: 0 0 10px var(--ps-violet);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.ps-ws-reticle-cue.is-ready {
+  border-color: #ffffff;
+  background: rgba(88, 28, 135, 0.92);
+  color: #ffffff;
+  text-shadow: 0 0 12px #ffffff, 0 0 22px #ff2a85;
+  animation: ps-ws-pulse 0.45s ease-in-out infinite;
+}
+
+.ps-ws-banner {
+  padding: 5px 13px;
+  background: rgba(24, 8, 44, 0.9);
+  border: 2px solid #c084fc;
+  color: #f5d0fe;
+  font-family: var(--font-pixel);
+  font-size: 10px;
+  letter-spacing: 1px;
+  text-align: center;
+  text-shadow: 0 0 10px #a855f7;
+  animation: ps-ws-pulse 1.2s ease-in-out infinite;
+  white-space: nowrap;
+}
+
+.ps-ws-banner.is-ready {
+  border-color: #ffffff;
+  background: rgba(107, 33, 168, 0.94);
+  color: #ffffff;
+  text-shadow: 0 0 14px #ffffff, 0 0 24px #ff2a85;
+  animation-duration: 0.45s;
+}
+
+/* ============================================================
+   GEOMETRY DASH AERIAL ORB FLOATING RETICLE PROMPT
+   ============================================================ */
+@keyframes ps-orb-pulse {
+  0%, 100% {
+    transform: translateX(-50%) scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: translateX(-50%) scale(1.07);
+    opacity: 1;
+  }
+}
+
+.ps-air-orb-prompt {
+  position: fixed;
+  top: calc(50% - 70px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 13px;
+  background: rgba(5, 8, 22, 0.88);
+  border: 2px solid currentColor;
+  font-family: var(--font-pixel);
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  text-shadow: 0 0 10px currentColor;
+  box-shadow: 0 0 18px currentColor;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: ps-orb-pulse 0.55s ease-in-out infinite;
+}
+
+.ps-air-orb-prompt.is-jump {
+  color: #ffe600;
+}
+
+.ps-air-orb-prompt.is-dash {
+  color: #00f5ff;
+}
+
+.ps-air-orb-prompt.is-boost {
+  color: #ff2a85;
+}
+
+/* ============================================================
+   COSMETIC CURSOR SHOP (DROP-IN MENU & ESC PAUSE MENU)
+   ============================================================ */
+.ps-shop-section {
+  margin-bottom: 14px;
+  padding: 10px 11px;
+  background: rgba(10, 16, 34, 0.78);
+  border: 2px solid rgba(168, 85, 247, 0.48);
+  box-shadow: inset 0 0 18px rgba(168, 85, 247, 0.08);
+}
+
+.ps-shop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ps-shop-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ps-shop-title {
+  font-family: var(--font-pixel);
+  font-size: 11px;
+  letter-spacing: 1.2px;
+  color: #e9d5ff;
+  text-shadow: 0 0 8px rgba(168, 85, 247, 0.65);
+}
+
+.ps-shop-pts-pill {
+  padding: 2px 7px;
+  background: rgba(255, 184, 0, 0.16);
+  border: 1px solid var(--ps-gold);
+  color: var(--ps-gold);
+  font-family: var(--font-pixel);
+  font-size: 9px;
+  letter-spacing: 0.8px;
+}
+
+.ps-shop-sub {
+  font-family: var(--font-pixel);
+  font-size: 8px;
+  color: var(--ps-muted);
+  letter-spacing: 0.6px;
+}
+
+.ps-shop-toggle-btn {
+  cursor: pointer;
+  padding: 3px 8px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(168, 85, 247, 0.6);
+  color: #e9d5ff;
+  font-family: var(--font-pixel);
+  font-size: 9px;
+}
+
+.ps-shop-toggle-btn:hover {
+  border-color: var(--ps-cyan);
+  color: var(--ps-cyan);
+}
+
+.ps-shop-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+  margin-top: 9px;
+}
+
+.ps-shop-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 8px;
+  background: rgba(5, 8, 20, 0.88);
+  border: 2px solid rgba(148, 163, 184, 0.28);
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.ps-shop-card.is-equipped {
+  border-color: var(--ps-cyan);
+  box-shadow: 0 0 14px rgba(0, 245, 255, 0.3);
+}
+
+.ps-shop-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ps-shop-swatch {
+  width: 10px;
+  height: 10px;
+  flex-shrink: 0;
+  border: 1px solid #ffffff;
+}
+
+.ps-shop-name {
+  font-family: var(--font-pixel);
+  font-size: 9px;
+  color: #f8fafc;
+  line-height: 1.2;
+}
+
+.ps-shop-desc {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--ps-muted);
+  font-weight: 600;
+}
+
+.ps-shop-btn {
+  width: 100%;
+  cursor: pointer;
+  padding: 4px 6px;
+  font-family: var(--font-pixel);
+  font-size: 8px;
+  letter-spacing: 0.6px;
+  border: 1px solid rgba(148, 163, 184, 0.4);
+  background: rgba(15, 23, 42, 0.9);
+  color: #cbd5e1;
+  transition: filter 0.1s ease, border-color 0.12s ease;
+}
+
+.ps-shop-btn:hover:not(:disabled) {
+  filter: brightness(1.15);
+}
+
+.ps-shop-btn.is-equipped {
+  cursor: default;
+  border-color: var(--ps-cyan);
+  background: rgba(0, 245, 255, 0.22);
+  color: var(--ps-cyan);
+}
+
+.ps-shop-btn.is-equip {
+  border-color: var(--ps-lime);
+  background: rgba(57, 255, 20, 0.14);
+  color: var(--ps-lime);
+}
+
+.ps-shop-btn.is-unlock {
+  border-color: var(--ps-gold);
+  background: rgba(255, 184, 0, 0.18);
+  color: var(--ps-gold);
+}
+
+.ps-shop-btn:disabled:not(.is-equipped) {
+  cursor: not-allowed;
+  opacity: 0.48;
 }

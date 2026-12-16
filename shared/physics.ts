@@ -1,4 +1,4 @@
-import { checkJumpPads, resolvePlayerCollisions } from './arena.js';
+import { type AirOrbKind, checkAirOrbs, checkJumpPads, resolvePlayerCollisions } from './arena.js';
 import {
   AIR_STRAFE_ACCEL,
   AIR_STRAFE_WISH_CAP,
@@ -67,6 +67,8 @@ export interface PlayerMotionState {
   slamming: boolean;
   slamPeakSpeed: number;
   slamBounceTimer: number;
+  airOrbCooldown: number;
+  lastAirOrbId: number;
   dead: boolean;
 }
 
@@ -97,6 +99,8 @@ export interface PhysicsStepEvents {
   landed: boolean;
   jumped: boolean;
   fellInVoid: boolean;
+  airOrbTriggered: AirOrbKind | null;
+  nearAirOrb: AirOrbKind | null;
 }
 
 export function createInitialMotionState(x = 0, y = 2, z = 0, yaw = 0): PlayerMotionState {
@@ -126,6 +130,8 @@ export function createInitialMotionState(x = 0, y = 2, z = 0, yaw = 0): PlayerMo
     slamming: false,
     slamPeakSpeed: 0,
     slamBounceTimer: 0,
+    airOrbCooldown: 0,
+    lastAirOrbId: -1,
     dead: false,
   };
 }
@@ -155,8 +161,16 @@ export function stepPlayerPhysics(
   state: PlayerMotionState,
   input: MoveInput,
   dt: number,
-  brokenMask?: Uint8Array | readonly boolean[]
+  brokenMask?: Uint8Array | readonly boolean[],
+  speedMult = 1.0,
+  maxDashes = DASH_CHARGES
 ): PhysicsStepEvents {
+  const effMult = Math.max(0.5, speedMult);
+  const effBaseSpeed = BASE_SPEED * effMult;
+  const effDashSpeed = DASH_SPEED * effMult;
+  const effHardSpeed = MAX_HARD_SPEED * effMult;
+  const effMaxDashes = Math.max(1, maxDashes);
+
   const events: PhysicsStepEvents = {
     dashed: false,
     dashSlide: false,
@@ -170,6 +184,8 @@ export function stepPlayerPhysics(
     landed: false,
     jumped: false,
     fellInVoid: false,
+    airOrbTriggered: null,
+    nearAirOrb: null,
   };
 
   if (state.dead || dt <= 0) return events;
@@ -178,12 +194,12 @@ export function stepPlayerPhysics(
   state.pitch = input.pitch;
 
   // Recharge dash charges smoothly
-  if (state.dashCharges < DASH_CHARGES) {
+  if (state.dashCharges < effMaxDashes) {
     state.dashRechargeTimer += dt;
     if (state.dashRechargeTimer >= DASH_RECHARGE_S) {
       state.dashRechargeTimer -= DASH_RECHARGE_S;
       state.dashCharges++;
-      if (state.dashCharges >= DASH_CHARGES) {
+      if (state.dashCharges >= effMaxDashes) {
         state.dashRechargeTimer = 0;
       }
     }
@@ -207,10 +223,15 @@ export function stepPlayerPhysics(
   if (state.slideBoostCooldown > 0) state.slideBoostCooldown = Math.max(0, state.slideBoostCooldown - dt);
   if (state.jumpPadCooldown > 0) state.jumpPadCooldown = Math.max(0, state.jumpPadCooldown - dt);
   if (state.slamBounceTimer > 0) state.slamBounceTimer = Math.max(0, state.slamBounceTimer - dt);
+  if (state.airOrbCooldown > 0) {
+    state.airOrbCooldown = Math.max(0, state.airOrbCooldown - dt);
+    if (state.airOrbCooldown === 0) state.lastAirOrbId = -1;
+  }
 
   if (input.jumpPressed) {
     state.jumpBufferTimer = 0.12;
   }
+  const orbInputPressed = input.jumpPressed || input.dashPressed || state.jumpBufferTimer > 0;
 
   // Forward & right vectors (yaw=0 looks toward -Z)
   const sinY = Math.sin(state.yaw);
@@ -258,7 +279,7 @@ export function stepPlayerPhysics(
     const dx = wishLen > 1e-4 ? wishX : fwdX;
     const dz = wishLen > 1e-4 ? wishZ : fwdZ;
     const horiz = Math.hypot(state.vel.x, state.vel.z);
-    const burst = Math.min(MAX_HARD_SPEED, Math.max(DASH_SPEED, horiz + DASH_BONUS));
+    const burst = Math.min(effHardSpeed, Math.max(effDashSpeed, horiz + DASH_BONUS * effMult));
     state.vel.x = dx * burst;
     state.vel.z = dz * burst;
     if (!state.grounded && state.vel.y < 1.5) {
@@ -278,7 +299,7 @@ export function stepPlayerPhysics(
     const horiz = Math.hypot(state.vel.x, state.vel.z);
     if (state.dashTimer > 0 || state.postDashTimer > 0) {
       // DASH -> SLIDE combo! Carry and boost dash inertia!
-      const boosted = Math.min(MAX_HARD_SPEED, Math.max(DASH_SPEED * 1.05, horiz * SLIDE_BOOST));
+      const boosted = Math.min(effHardSpeed, Math.max(effDashSpeed * 1.05, horiz * SLIDE_BOOST));
       const len = horiz > 1e-4 ? horiz : 1;
       const dirX = horiz > 1e-4 ? state.vel.x / len : state.dashDirX;
       const dirZ = horiz > 1e-4 ? state.vel.z / len : state.dashDirZ;
@@ -291,7 +312,7 @@ export function stepPlayerPhysics(
       // SLAM-BOUNCE via Slide!
       const dirX = wishLen > 1e-4 ? wishX : fwdX;
       const dirZ = wishLen > 1e-4 ? wishZ : fwdZ;
-      const bounceSpeed = Math.min(MAX_HARD_SPEED, Math.max(BASE_SPEED * 1.9, horiz + SLAM_BOUNCE_BONUS));
+      const bounceSpeed = Math.min(effHardSpeed, Math.max(effBaseSpeed * 1.9, horiz + SLAM_BOUNCE_BONUS));
       state.vel.x = dirX * bounceSpeed;
       state.vel.z = dirZ * bounceSpeed;
       state.vel.y = JUMP_SPEED * 0.9;
@@ -299,7 +320,7 @@ export function stepPlayerPhysics(
       state.slamBounceTimer = 0;
       events.slamBounce = true;
     } else if (horiz >= SLIDE_MIN_SPEED && state.slideBoostCooldown <= 0) {
-      const boosted = Math.min(MAX_HARD_SPEED, horiz * 1.12);
+      const boosted = Math.min(effHardSpeed, horiz * 1.12);
       const k = boosted / horiz;
       state.vel.x *= k;
       state.vel.z *= k;
@@ -315,7 +336,7 @@ export function stepPlayerPhysics(
       const horiz = Math.hypot(state.vel.x, state.vel.z);
       const dirX = wishLen > 1e-4 ? wishX : fwdX;
       const dirZ = wishLen > 1e-4 ? wishZ : fwdZ;
-      const bounceSpeed = Math.min(MAX_HARD_SPEED, Math.max(BASE_SPEED * 1.85, horiz + SLAM_BOUNCE_BONUS));
+      const bounceSpeed = Math.min(effHardSpeed, Math.max(effBaseSpeed * 1.85, horiz + SLAM_BOUNCE_BONUS));
       state.vel.x = dirX * bounceSpeed;
       state.vel.z = dirZ * bounceSpeed;
       state.vel.y = JUMP_SPEED * 1.18;
@@ -336,7 +357,7 @@ export function stepPlayerPhysics(
         // SLIDE-HOP! Preserves full slide velocity + slight forward kick
         const horiz = Math.hypot(state.vel.x, state.vel.z);
         if (horiz > 2) {
-          const next = Math.min(MAX_HARD_SPEED, horiz + 1.8);
+          const next = Math.min(effHardSpeed, horiz + 1.8);
           const k = next / horiz;
           state.vel.x *= k;
           state.vel.z *= k;
@@ -349,7 +370,7 @@ export function stepPlayerPhysics(
     } else if (state.wallrunSide !== 0 || state.wallCoyoteTimer > 0) {
       // WALL-KICK!
       const horiz = Math.hypot(state.vel.x, state.vel.z);
-      const boostedFwd = Math.min(MAX_HARD_SPEED, Math.max(BASE_SPEED * 1.25, horiz * WALLKICK_FWD_MULT));
+      const boostedFwd = Math.min(effHardSpeed, Math.max(effBaseSpeed * 1.25, horiz * WALLKICK_FWD_MULT));
       // Blend look forward with tangent so player launches where aiming away from wall
       let dirX = fwdX * 0.7 + state.wallNormalX * 0.45;
       let dirZ = fwdZ * 0.7 + state.wallNormalZ * 0.45;
@@ -393,9 +414,9 @@ export function stepPlayerPhysics(
       } else if (wishLen > 1e-4) {
         // Standard crisp ground accel without clamping excess momentum down abruptly
         const proj = state.vel.x * wishX + state.vel.z * wishZ;
-        const add = BASE_SPEED - proj;
+        const add = effBaseSpeed - proj;
         if (add > 0) {
-          const accel = Math.min(add, GROUND_ACCEL * dt);
+          const accel = Math.min(add, GROUND_ACCEL * effMult * dt);
           state.vel.x += wishX * accel;
           state.vel.z += wishZ * accel;
         }
@@ -409,7 +430,7 @@ export function stepPlayerPhysics(
       const tangX = tx * signT;
       const tangZ = tz * signT;
       const speed = Math.hypot(state.vel.x, state.vel.z);
-      const nextSpeed = Math.min(MAX_HARD_SPEED, Math.max(BASE_SPEED * 1.15, speed + WALLRUN_SPEED_GAIN * dt));
+      const nextSpeed = Math.min(effHardSpeed, Math.max(effBaseSpeed * 1.15, speed + WALLRUN_SPEED_GAIN * dt));
       state.vel.x = tangX * nextSpeed - state.wallNormalX * 2.0;
       state.vel.z = tangZ * nextSpeed - state.wallNormalZ * 2.0;
     } else {
@@ -439,7 +460,7 @@ export function stepPlayerPhysics(
     state.slamPeakSpeed = Math.max(state.slamPeakSpeed, Math.abs(state.vel.y));
   }
 
-  clampHorizSpeed(state.vel, MAX_HARD_SPEED);
+  clampHorizSpeed(state.vel, effHardSpeed);
 
   // Position integration
   state.pos.x += state.vel.x * dt;
@@ -461,7 +482,7 @@ export function stepPlayerPhysics(
     if (horizLen > 1e-4) {
       state.vel.x += (slopeDirX / horizLen) * SLIDE_SLOPE_ACCEL * dt;
       state.vel.z += (slopeDirZ / horizLen) * SLIDE_SLOPE_ACCEL * dt;
-      clampHorizSpeed(state.vel, MAX_HARD_SPEED);
+      clampHorizSpeed(state.vel, effHardSpeed);
     }
   }
 
@@ -517,7 +538,7 @@ export function stepPlayerPhysics(
       const horiz = Math.hypot(state.vel.x, state.vel.z);
       const dirX = horiz > 1.5 ? state.vel.x / horiz : fwdX;
       const dirZ = horiz > 1.5 ? state.vel.z / horiz : fwdZ;
-      const newHoriz = Math.min(MAX_HARD_SPEED, Math.max(BASE_SPEED * 1.45, horiz + pad.boostFwd));
+      const newHoriz = Math.min(effHardSpeed, Math.max(effBaseSpeed * 1.45, horiz + pad.boostFwd));
       state.vel.x = dirX * newHoriz;
       state.vel.z = dirZ * newHoriz;
       state.grounded = false;
@@ -525,8 +546,61 @@ export function stepPlayerPhysics(
       state.slamming = false;
       state.wallrunSide = 0;
       state.jumpPadCooldown = 0.35;
-      state.dashCharges = Math.min(DASH_CHARGES, state.dashCharges + 1);
+      state.dashCharges = Math.min(effMaxDashes, state.dashCharges + 1);
       events.jumpPad = true;
+    }
+  }
+
+  // Intangible Geometry-Dash style aerial orbs
+  if (!state.grounded) {
+    const orb = checkAirOrbs({ x: state.pos.x, y: state.pos.y + 0.9, z: state.pos.z }, PLAYER_RADIUS);
+    if (orb) {
+      events.nearAirOrb = orb.kind;
+      const canTrigger = orb.id !== state.lastAirOrbId || state.airOrbCooldown <= 0;
+      const distCenterSq =
+        (state.pos.x - orb.x) * (state.pos.x - orb.x) +
+        (state.pos.y + 0.9 - orb.y) * (state.pos.y + 0.9 - orb.y) +
+        (state.pos.z - orb.z) * (state.pos.z - orb.z);
+      const autoBoostHit = orb.kind === 'boost' && distCenterSq <= 1.2 * 1.2;
+      if (canTrigger && (orbInputPressed || autoBoostHit)) {
+        const horiz = Math.hypot(state.vel.x, state.vel.z);
+        const dirX = horiz > 1.0 ? state.vel.x / horiz : fwdX;
+        const dirZ = horiz > 1.0 ? state.vel.z / horiz : fwdZ;
+
+        if (orb.kind === 'jump') {
+          state.vel.y = 15.8;
+          const nextH = Math.min(effHardSpeed, Math.max(effBaseSpeed * 1.25, horiz + 4.5));
+          state.vel.x = dirX * nextH;
+          state.vel.z = dirZ * nextH;
+        } else if (orb.kind === 'dash') {
+          const cosP = Math.cos(state.pitch);
+          const lx = -sinY * cosP;
+          const ly = Math.sin(state.pitch);
+          const lz = -cosY * cosP;
+          const speed3d = Math.min(effHardSpeed, Math.max(36 * effMult, horiz + 12));
+          state.vel.x = lx * speed3d;
+          state.vel.y = Math.max(6.0, ly * speed3d);
+          state.vel.z = lz * speed3d;
+          state.dashTimer = 0.22;
+          state.dashDirX = fwdX;
+          state.dashDirZ = fwdZ;
+        } else {
+          state.vel.y = 19.5;
+          const nextH = Math.min(effHardSpeed, Math.max(effBaseSpeed * 1.45, horiz + 8.0));
+          state.vel.x = dirX * nextH;
+          state.vel.z = dirZ * nextH;
+        }
+
+        state.grounded = false;
+        state.sliding = false;
+        state.slamming = false;
+        state.wallrunSide = 0;
+        state.jumpBufferTimer = 0;
+        state.dashCharges = Math.min(effMaxDashes, state.dashCharges + 1);
+        state.airOrbCooldown = 0.22;
+        state.lastAirOrbId = orb.id;
+        events.airOrbTriggered = orb.kind;
+      }
     }
   }
 

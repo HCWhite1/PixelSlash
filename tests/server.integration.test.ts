@@ -10,13 +10,22 @@ import { getArenaData } from '../shared/arena.js';
 import { ATTACK_SPECS } from '../shared/combat.js';
 import {
   AttackKind,
+  CURSOR_COLORS,
+  CURSOR_COSMETICS,
   DESTRUCTIBLE_REGEN_MS,
   FLAG_BOT,
   FLAG_DEAD,
   FLAG_GROUNDED,
+  FLAG_WORLD_SLASH,
+  FLAG_WS_CHARGING,
   MAX_HP,
+  MAX_OVERHEALTH_HP,
   MIN_POPULATED_ACTORS,
+  PickupKind,
   RESPAWN_TIME_S,
+  SHIELD_BONUS_HP,
+  SHIELD_RESPAWN_MS,
+  VOID_RESPAWN_TIME_S,
 } from '../shared/constants.js';
 import {
   MSG_ATTACK_FX,
@@ -24,6 +33,8 @@ import {
   MSG_DESTRUCTIBLES_FULL,
   MSG_HIT,
   MSG_KILL,
+  MSG_PICKUPS_FULL,
+  MSG_PICKUP_UPDATE,
   MSG_PONG,
   MSG_ROSTER_ADD,
   MSG_ROSTER_REMOVE,
@@ -36,6 +47,8 @@ import {
   decodeDestructiblesFull,
   decodeHit,
   decodeKill,
+  decodePickupUpdate,
+  decodePickupsFull,
   decodePong,
   decodeRosterAdd,
   decodeRosterRemove,
@@ -152,6 +165,10 @@ class TestClient {
     const w = await this.waitFor(MSG_WELCOME, decodeWelcome);
     this.selfId = w.selfId;
     return w.selfId;
+  }
+
+  welcomeColor(): number {
+    return this.all(MSG_WELCOME, decodeWelcome)[0].colorIndex;
   }
 
   sendState(x: number, y: number, z: number, vx = 0, vy = 0, vz = 0, yaw = 0): void {
@@ -408,31 +425,49 @@ describe('websocket gameplay (2 real clients)', () => {
     await app.close();
   });
 
-  it('joins: WELCOME, DESTRUCTIBLES_FULL, ROSTER_ADD both ways, SNAPSHOT', async () => {
+  it('joins: WELCOME, DESTRUCTIBLES_FULL, ROSTER_ADD both ways, SNAPSHOT, unique assigned colors', async () => {
     c1 = await TestClient.connect(port);
     const id1 = await c1.join('Alpha', 1);
     expect(id1).toBeGreaterThan(0);
     const welcome = c1.all(MSG_WELCOME, decodeWelcome)[0];
     expect(welcome.tickHz).toBe(20);
     expect(welcome.arenaBlockCount).toBe(getArenaData().destructibles.length);
+    expect(welcome.colorIndex).toBeGreaterThanOrEqual(0);
+    expect(welcome.colorIndex).toBeLessThan(CURSOR_COLORS.length);
     const full = await c1.waitFor(MSG_DESTRUCTIBLES_FULL, decodeDestructiblesFull);
     expect(full.states).toHaveLength(getArenaData().destructibles.length);
     expect(full.states.every((s, i) => !s.broken && s.hp === getArenaData().destructibles[i].maxHp)).toBe(true);
 
     const mark1 = c1.mark();
     c2 = await TestClient.connect(port);
-    const id2 = await c2.join('Bravo', 2);
+    const id2 = await c2.join('Bravo', 1);
     expect(id2).not.toBe(id1);
+    const color1 = c1.welcomeColor();
+    const color2 = c2.welcomeColor();
+    expect(color2).not.toBe(color1);
 
     const rosterForC2 = await c2.waitFor(MSG_ROSTER_ADD, decodeRosterAdd, (r) => r.id === id1);
-    expect(rosterForC2).toEqual({ id: id1, colorIndex: 1, isBot: false, name: 'Alpha' });
+    expect(rosterForC2).toEqual({
+      id: id1,
+      colorIndex: color1,
+      isBot: false,
+      cursorStyle: 1,
+      name: 'Alpha',
+    });
     const rosterForC1 = await c1.waitFor(MSG_ROSTER_ADD, decodeRosterAdd, (r) => r.id === id2, mark1);
-    expect(rosterForC1).toEqual({ id: id2, colorIndex: 2, isBot: false, name: 'Bravo' });
+    expect(rosterForC1).toEqual({
+      id: id2,
+      colorIndex: color2,
+      isBot: false,
+      cursorStyle: 1,
+      name: 'Bravo',
+    });
 
     const snap = await c2.waitFor(MSG_SNAPSHOT, decodeSnapshot, (s) => s.actors.length === 2);
     expect(actorIn(snap, id1)?.hp).toBe(MAX_HP);
     expect(actorIn(snap, id2)?.hp).toBe(MAX_HP);
     expect(app.game.getStats().players).toBe(2);
+    expect(app.game.getStats().bots).toBe(0);
   });
 
   it('PING -> PONG', async () => {
@@ -785,6 +820,213 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     conn.receive(pool.subarray(37));
     const id = sink.of(MSG_WELCOME, decodeWelcome)[0].selfId;
     expect(sim.server.getActor(id)?.name).toBe('Offset');
+  });
+
+  it('defaults to zero bots, assigns unique colors until all colors are used, and keeps color on rename', () => {
+    const defServer = new PixelSlashServer({ autoTick: false });
+    expect(defServer.enableBots).toBe(false);
+    expect(defServer.getStats().bots).toBe(0);
+
+    const sim = makeSim();
+    const joined = Array.from({ length: CURSOR_COLORS.length }, (_, i) => sim.join(`P${i}`, 0));
+    const colors = joined.map((j) => j.sink.of(MSG_WELCOME, decodeWelcome)[0].colorIndex);
+    expect(new Set(colors).size).toBe(CURSOR_COLORS.length);
+
+    // 9th player wraps smoothly to a valid color index
+    const extra = sim.join('P_extra', 0);
+    const extraColor = extra.sink.of(MSG_WELCOME, decodeWelcome)[0].colorIndex;
+    expect(extraColor).toBeGreaterThanOrEqual(0);
+    expect(extraColor).toBeLessThan(CURSOR_COLORS.length);
+
+    // Renaming via MSG_JOIN keeps assigned color and updates others
+    joined[0].conn.receive(encodeJoin('RenamedAlpha', 7));
+    expect(sim.server.getActor(joined[0].id)?.name).toBe('RenamedAlpha');
+    expect(sim.server.getActor(joined[0].id)?.colorIndex).toBe(colors[0]);
+  });
+
+  it('killstreak bonuses heal killer, boost damage, reduce cooldowns, and use 5s PvP vs 1.8s void respawn', () => {
+    const sim = makeSim();
+    const killer = sim.join('Killer');
+    const victim = sim.join('Victim');
+
+    // Give killer 3 kills (BLAZING tier: +22% dmg, 0.85x cd, +35 heal)
+    for (let k = 0; k < 3; k++) {
+      sim.server.teleportActor(killer.id, 10, 0, -44);
+      sim.server.teleportActor(victim.id, 10, 0, -46);
+      sendState(killer.conn, 10, 0, -44);
+      sendState(victim.conn, 10, 0, -46);
+      sendAttack(killer.conn, AttackKind.FlashSlam, [10, 0.5, -45], [0, 0, -1], 1);
+      sim.advance(ATTACK_SPECS[AttackKind.FlashWave].cooldownMs + 50);
+      sendAttack(killer.conn, AttackKind.FlashWave, [10, 1.5, -44], [0, 0, -1], 1);
+      expect(sim.server.getActor(victim.id)?.dead).toBe(true);
+
+      // PvP kill requires RESPAWN_TIME_S (5.0s) for killcam, not 1.8s
+      sim.advance(VOID_RESPAWN_TIME_S * 1000 + 50);
+      sim.tick();
+      expect(sim.server.getActor(victim.id)?.dead).toBe(true);
+
+      sim.advance((RESPAWN_TIME_S - VOID_RESPAWN_TIME_S) * 1000 + 50);
+      sim.tick();
+      expect(sim.server.getActor(victim.id)?.dead).toBe(false);
+    }
+
+    expect(sim.server.getActor(killer.id)?.streak).toBe(3);
+
+    // Damage victim with victim hitting killer once first so we also test kill heal next
+    sim.server.teleportActor(killer.id, 10, 0, -44);
+    sim.server.teleportActor(victim.id, 10, 0, -46);
+    sendState(killer.conn, 10, 0, -44);
+    sendState(victim.conn, 10, 0, -46);
+    sendAttack(victim.conn, AttackKind.Slash1, [10, 1.5, -46], [0, 0, 1]);
+    expect(sim.server.getActor(killer.id)?.hp).toBe(MAX_HP - 24);
+
+    // Killer (streak 3) Slash1 deals round(24 * 1.22) = 29 instead of 24!
+    sendAttack(killer.conn, AttackKind.Slash1, [10, 1.5, -44], [0, 0, -1]);
+    expect(sim.server.getActor(victim.id)?.hp).toBe(MAX_HP - 29);
+
+    // Reduced cooldown: 210 * 0.85 = 178.5ms (-40ms jitter = 138.5ms); 150ms passes!
+    sim.advance(155);
+    sendAttack(killer.conn, AttackKind.Slash1, [10, 1.5, -44], [0, 0, -1]);
+    expect(sim.server.getActor(victim.id)?.hp).toBe(MAX_HP - 58);
+
+    // Finish off victim -> killer gets healed on streak 4 (BLAZING heals +35)
+    sim.advance(ATTACK_SPECS[AttackKind.FlashWave].cooldownMs);
+    sendAttack(killer.conn, AttackKind.FlashWave, [10, 1.5, -44], [0, 0, -1], 1);
+    expect(sim.server.getActor(victim.id)?.dead).toBe(true);
+    expect(sim.server.getActor(killer.id)?.hp).toBe(MAX_HP);
+  });
+
+  it('Shield orb grants +150 overhealth (up to MAX_OVERHEALTH_HP), respawns, and is preserved on kill', () => {
+    const sim = makeSim();
+    const shieldPickup = getArenaData().pickups.find((p) => p.kind === PickupKind.Shield)!;
+    expect(shieldPickup).toBeDefined();
+
+    const p1 = sim.join('ShieldOne', 0, true);
+    const p2 = sim.join('TargetTwo', 1, true);
+
+    const initialPickups = p1.sink.of(MSG_PICKUPS_FULL, decodePickupsFull)[0];
+    expect(initialPickups).toBeDefined();
+    expect(initialPickups.states).toHaveLength(getArenaData().pickups.length);
+    expect(initialPickups.states.every(Boolean)).toBe(true);
+
+    // Move p1 onto shield pickup
+    sim.server.teleportActor(p1.id, shieldPickup.x, shieldPickup.y - 0.5, shieldPickup.z);
+    sendState(p1.conn, shieldPickup.x, shieldPickup.y - 0.5, shieldPickup.z);
+    sim.tick();
+
+    expect(sim.server.getActor(p1.id)?.hp).toBe(MAX_OVERHEALTH_HP);
+    const updates = p1.sink.of(MSG_PICKUP_UPDATE, decodePickupUpdate);
+    expect(updates.some((u) => u.pickupId === shieldPickup.id && u.active === false)).toBe(true);
+    const snap = decodeSnapshot(p1.sink.lastSnapshot!)!;
+    expect(actorIn(snap, p1.id)?.hp).toBe(MAX_OVERHEALTH_HP);
+
+    // Move both to open floor; p2 hits p1 once (250 - 24 = 226), then p1 kills p2 -> 226 stays preserved (> MAX_HP)
+    sim.server.teleportActor(p1.id, 10, 0, -44);
+    sim.server.teleportActor(p2.id, 10, 0, -46);
+    sendState(p1.conn, 10, 0, -44);
+    sendState(p2.conn, 10, 0, -46);
+    sendAttack(p2.conn, AttackKind.Slash1, [10, 1.5, -46], [0, 0, 1]);
+    expect(sim.server.getActor(p1.id)?.hp).toBe(MAX_HP + SHIELD_BONUS_HP - 24);
+
+    sendAttack(p1.conn, AttackKind.FlashSlam, [10, 0.5, -45], [0, 0, -1], 1);
+    sim.advance(ATTACK_SPECS[AttackKind.FlashWave].cooldownMs + 50);
+    sendAttack(p1.conn, AttackKind.FlashWave, [10, 1.5, -44], [0, 0, -1], 1);
+    expect(sim.server.getActor(p2.id)?.dead).toBe(true);
+    expect(sim.server.getActor(p1.id)?.hp).toBe(MAX_HP + SHIELD_BONUS_HP - 24);
+
+    // Shield pickup respawns after SHIELD_RESPAWN_MS
+    sim.advance(SHIELD_RESPAWN_MS + 100);
+    sim.tick();
+    const afterRespawn = p1.sink.of(MSG_PICKUP_UPDATE, decodePickupUpdate);
+    expect(afterRespawn.some((u) => u.pickupId === shieldPickup.id && u.active === true)).toBe(true);
+  });
+
+  it('World Slash orb grants FLAG_WORLD_SLASH, mirrors charging, and wall-piercing cleaves shielded targets', () => {
+    const sim = makeSim();
+    const wsPickup = getArenaData().pickups.find((p) => p.kind === PickupKind.WorldSlash)!;
+    const shieldPickup = getArenaData().pickups.find((p) => p.kind === PickupKind.Shield)!;
+    expect(wsPickup).toBeDefined();
+
+    const attacker = sim.join('Vergil', 0, true);
+    const shielded = sim.join('Tank', 1, true);
+
+    // Un-orbed World Slash must be rejected by server
+    sim.server.teleportActor(attacker.id, -20, 0, 0);
+    sim.server.teleportActor(shielded.id, 20, 0, 0);
+    sendState(attacker.conn, -20, 0, 0);
+    sendState(shielded.conn, 20, 0, 0);
+    sendAttack(attacker.conn, AttackKind.WorldSlash, [-20, 1.5, 0], [1, 0, 0], 1);
+    expect(sim.server.getActor(shielded.id)?.hp).toBe(MAX_HP);
+
+    // Shielded picks up Shield (+150 = 250 HP)
+    sim.server.teleportActor(shielded.id, shieldPickup.x, shieldPickup.y - 0.5, shieldPickup.z);
+    sendState(shielded.conn, shieldPickup.x, shieldPickup.y - 0.5, shieldPickup.z);
+    sim.tick();
+    expect(sim.server.getActor(shielded.id)?.hp).toBe(MAX_OVERHEALTH_HP);
+
+    // Attacker picks up World Slash orb
+    sim.server.teleportActor(attacker.id, wsPickup.x, wsPickup.y - 0.5, wsPickup.z);
+    sendState(attacker.conn, wsPickup.x, wsPickup.y - 0.5, wsPickup.z);
+    sim.tick();
+    expect(sim.server.getActor(attacker.id)?.hasWorldSlash).toBe(true);
+    let snap = decodeSnapshot(attacker.sink.lastSnapshot!)!;
+    expect((actorIn(snap, attacker.id)!.flags & FLAG_WORLD_SLASH) !== 0).toBe(true);
+
+    // Position across the central monolith wall: (-28, 0, 0) vs (28, 0, 0), and verify FLAG_WS_CHARGING
+    sim.server.teleportActor(attacker.id, -28, 0, 0);
+    sim.server.teleportActor(shielded.id, 28, 0, 0);
+    attacker.conn.receive(
+      encodeClientState({
+        clientTimeMs: sim.now,
+        x: -28,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        yaw: 0,
+        pitch: 0,
+        flags: FLAG_GROUNDED | FLAG_WS_CHARGING,
+      })
+    );
+    sendState(shielded.conn, 28, 0, 0);
+    sim.tick();
+    snap = decodeSnapshot(shielded.sink.lastSnapshot!)!;
+    expect((actorIn(snap, attacker.id)!.flags & FLAG_WS_CHARGING) !== 0).toBe(true);
+
+    // Unleash World Slash right through central walls -> one-shots 250 HP shielded victim & consumes orb
+    sendAttack(attacker.conn, AttackKind.WorldSlash, [-28, 1.5, 0], [1, 0, 0], 1);
+    expect(sim.server.getActor(shielded.id)?.dead).toBe(true);
+    expect(sim.server.getActor(shielded.id)?.hp).toBe(0);
+    expect(sim.server.getActor(attacker.id)?.hasWorldSlash).toBe(false);
+    expect(attacker.sink.of(MSG_KILL, decodeKill).some((k) => k.attackKind === AttackKind.WorldSlash)).toBe(true);
+    expect(shielded.sink.of(MSG_ATTACK_FX, decodeAttackFx).some((fx) => fx.kind === AttackKind.WorldSlash)).toBe(true);
+  });
+
+  it('syncs and live-updates cursorStyle in MSG_ROSTER_ADD', () => {
+    const sim = makeSim();
+    const styleId = CURSOR_COSMETICS[CURSOR_COSMETICS.length - 1].id;
+
+    const sinkA = new FakeSink();
+    const connA = sim.server.connect(sinkA);
+    connA.receive(encodeJoin('StyledA', styleId));
+    const idA = sinkA.of(MSG_WELCOME, decodeWelcome)[0].selfId;
+
+    const sinkB = new FakeSink();
+    const connB = sim.server.connect(sinkB);
+    connB.receive(encodeJoin('StyledB', 1));
+
+    const seenInitial = sinkB.of(MSG_ROSTER_ADD, decodeRosterAdd).find((r) => r.id === idA);
+    expect(seenInitial?.cursorStyle).toBe(styleId);
+
+    // Live style & name update via MSG_JOIN
+    const nextStyle = 2;
+    connA.receive(encodeJoin('KatanaMain', nextStyle));
+    const updates = sinkB.of(MSG_ROSTER_ADD, decodeRosterAdd).filter((r) => r.id === idA);
+    const latest = updates[updates.length - 1];
+    expect(latest.name).toBe('KatanaMain');
+    expect(latest.cursorStyle).toBe(nextStyle);
+    expect(sim.server.getActor(idA)?.cursorStyle).toBe(nextStyle);
   });
 
   it('keeps >= MIN_POPULATED_ACTORS with Holo-Bots and despawns them as humans join', () => {

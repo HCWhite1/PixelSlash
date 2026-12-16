@@ -49,11 +49,48 @@ export const SLAM_BOUNCE_BONUS = 14;
 export const VOID_FALL_Y = -18;
 
 export const MAX_HP = 100;
-export const RESPAWN_TIME_S = 1.6;
+export const MAX_OVERHEALTH_HP = 250;
+export const SHIELD_BONUS_HP = 150;
+export const RESPAWN_TIME_S = 5.0;
+export const VOID_RESPAWN_TIME_S = 1.8;
 export const DESTRUCTIBLE_REGEN_MS = 20000;
+export const WORLD_SLASH_CHARGE_S = 5.0;
+export const WORLD_SLASH_RESPAWN_MS = 35000;
+export const WORLD_SLASH_DROP_RESPAWN_MS = 8000;
+export const SHIELD_RESPAWN_MS = 18000;
 export const CORE_EXPLOSION_RADIUS = 6.5;
 export const CORE_EXPLOSION_DAMAGE = 45;
 export const FLOW_MAX = 100;
+
+export interface KillstreakTier {
+  readonly minStreak: number;
+  readonly name: string;
+  readonly speedMult: number;
+  readonly damageMult: number;
+  readonly cooldownMult: number;
+  readonly bonusDashes: number;
+  readonly killHealHp: number;
+  readonly flameLevel: 0 | 1 | 2 | 3 | 4;
+  readonly color: string;
+}
+
+export const KILLSTREAK_TIERS: readonly KillstreakTier[] = [
+  { minStreak: 0, name: '', speedMult: 1.0, damageMult: 1.0, cooldownMult: 1.0, bonusDashes: 0, killHealHp: 15, flameLevel: 0, color: '#94a3b8' },
+  { minStreak: 2, name: 'IGNITED', speedMult: 1.08, damageMult: 1.12, cooldownMult: 0.92, bonusDashes: 0, killHealHp: 25, flameLevel: 1, color: '#ffb800' },
+  { minStreak: 3, name: 'BLAZING', speedMult: 1.16, damageMult: 1.22, cooldownMult: 0.85, bonusDashes: 1, killHealHp: 35, flameLevel: 2, color: '#ff6b00' },
+  { minStreak: 5, name: 'INFERNO', speedMult: 1.24, damageMult: 1.32, cooldownMult: 0.75, bonusDashes: 1, killHealHp: 45, flameLevel: 3, color: '#ff2a55' },
+  { minStreak: 7, name: 'PLASMA OVERDRIVE', speedMult: 1.32, damageMult: 1.45, cooldownMult: 0.65, bonusDashes: 2, killHealHp: 60, flameLevel: 4, color: '#00f5ff' },
+];
+
+export function getKillstreakTier(streak: number): KillstreakTier {
+  let tier = KILLSTREAK_TIERS[0];
+  for (let i = 0; i < KILLSTREAK_TIERS.length; i++) {
+    if (streak >= KILLSTREAK_TIERS[i].minStreak) {
+      tier = KILLSTREAK_TIERS[i];
+    }
+  }
+  return tier;
+}
 
 export const ARENA_HALF_EXTENT = 58;
 export const MAX_NAME_LENGTH = 16;
@@ -66,7 +103,39 @@ export const enum AttackKind {
   Uppercut = 4,
   FlashSlam = 5,
   FlashNova = 6,
+  WorldSlash = 7,
 }
+
+export const enum PickupKind {
+  WorldSlash = 0,
+  Shield = 1,
+}
+
+export const enum CursorStyleId {
+  Classic = 0,
+  Robot = 1,
+  Flame = 2,
+  Laser = 3,
+  Electric = 4,
+  Katana = 5,
+}
+
+export interface CursorCosmetic {
+  readonly id: CursorStyleId;
+  readonly name: string;
+  readonly desc: string;
+  readonly cost: number;
+  readonly badgeColor: string;
+}
+
+export const CURSOR_COSMETICS: readonly CursorCosmetic[] = [
+  { id: CursorStyleId.Classic, name: 'PIXEL CLASSIC', desc: 'Original glowing cyber arrow', cost: 0, badgeColor: '#f8fafc' },
+  { id: CursorStyleId.Robot, name: 'MECHA ROBOT', desc: 'Armored visor & twin thruster vents', cost: 3, badgeColor: '#38bdf8' },
+  { id: CursorStyleId.Flame, name: 'INFERNO BLADE', desc: 'Jagged ember edge & eternal flame aura', cost: 5, badgeColor: '#ff6b00' },
+  { id: CursorStyleId.Laser, name: 'HYPER LASER', desc: 'Prism emitter tip & focused beam core', cost: 8, badgeColor: '#ff2a85' },
+  { id: CursorStyleId.Electric, name: 'VOLT STORM', desc: 'Tesla prongs & crackling arc rings', cost: 10, badgeColor: '#facc15' },
+  { id: CursorStyleId.Katana, name: 'CYBER KATANA', desc: 'Razor pixel-blade & neon tsuba guard', cost: 15, badgeColor: '#a855f7' },
+];
 
 export const FLAG_GROUNDED = 1 << 0;
 export const FLAG_SLIDING = 1 << 1;
@@ -76,6 +145,8 @@ export const FLAG_DASHING = 1 << 4;
 export const FLAG_DEAD = 1 << 5;
 export const FLAG_SLAMMING = 1 << 6;
 export const FLAG_BOT = 1 << 7;
+export const FLAG_WORLD_SLASH = 1 << 8;
+export const FLAG_WS_CHARGING = 1 << 9;
 
 export const CURSOR_COLORS: readonly number[] = [
   0x00f5ff, // Cyber Cyan

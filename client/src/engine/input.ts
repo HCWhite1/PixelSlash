@@ -1,4 +1,4 @@
-import { AttackKind } from '../../../shared/constants.js';
+import { AttackKind, WORLD_SLASH_CHARGE_S } from '../../../shared/constants.js';
 import type { MoveInput } from '../../../shared/physics.js';
 import { wrapAngle } from '../../../shared/protocol.js';
 import type { GameSettings } from '../types.js';
@@ -8,9 +8,21 @@ const BASE_MOUSE_SENS = 0.0022;
 const COMBO_RESET_MS = 650;
 const LMB_BUFFER_MS = 165;
 const RMB_CHARGE_DURATION_S = 0.85;
+const WORLD_SLASH_READY_THRESHOLD = 0.99;
 const WHEEL_DEBOUNCE_MS = 160;
 const WHEEL_THRESHOLD = 25;
 const WHEEL_ACCUM_EXPIRE_MS = 220;
+
+export interface InputFrameState {
+  rmbCharge: number;
+  worldSlashCharge: number;
+  isWorldSlashCharging: boolean;
+}
+
+export interface QueuedRmbAttack {
+  kind: AttackKind.FlashWave | AttackKind.WorldSlash;
+  charge: number;
+}
 
 export interface InputCallbacks {
   onPointerLockChange?: (locked: boolean) => void;
@@ -43,11 +55,16 @@ export class InputManager {
   private comboStep = 0;
   private lastSlashMs = -10000;
 
-  // RMB charge -> FlashWave on release
+  // RMB charge -> FlashWave or 5s World Slash on release
   private rmbHeld = false;
   private rmbCharge = 0;
   private rmbReleasedCharge: number | null = null;
   private rmbReleaseBufferUntilMs = 0;
+  private worldSlashAvailable = false;
+  private worldSlashCharging = false;
+  private worldSlashCharge = 0;
+  private worldSlashReleased = false;
+  private worldSlashReleaseBufferUntilMs = 0;
 
   // Scroll wheel / Q / F triggers
   private wheelAccum = 0;
@@ -117,6 +134,16 @@ export class InputManager {
     }
   }
 
+  public setWorldSlashAvailable(has: boolean): void {
+    this.worldSlashAvailable = has;
+    if (!has) {
+      this.worldSlashCharging = false;
+      this.worldSlashCharge = 0;
+      this.worldSlashReleased = false;
+      this.worldSlashReleaseBufferUntilMs = 0;
+    }
+  }
+
   public resetInputState(): void {
     this.keysDown.clear();
     this.jumpPressedEdge = false;
@@ -128,6 +155,10 @@ export class InputManager {
     this.rmbCharge = 0;
     this.rmbReleasedCharge = null;
     this.rmbReleaseBufferUntilMs = 0;
+    this.worldSlashCharging = false;
+    this.worldSlashCharge = 0;
+    this.worldSlashReleased = false;
+    this.worldSlashReleaseBufferUntilMs = 0;
     this.wheelAccum = 0;
     this.wheelUpQueuedUntilMs = 0;
     this.wheelDownQueuedUntilMs = 0;
@@ -135,13 +166,31 @@ export class InputManager {
 
   public update(dt: number, nowMs: number): void {
     if (this.rmbHeld && this.pointerLocked && this.active) {
-      this.rmbCharge = Math.min(1, this.rmbCharge + dt / RMB_CHARGE_DURATION_S);
+      if (this.worldSlashCharging) {
+        if (!this.worldSlashAvailable) {
+          this.worldSlashCharging = false;
+          this.worldSlashCharge = 0;
+          this.rmbCharge = 0;
+        } else {
+          this.worldSlashCharge = Math.min(1, this.worldSlashCharge + dt / WORLD_SLASH_CHARGE_S);
+          this.rmbCharge = this.worldSlashCharge;
+        }
+      } else {
+        this.rmbCharge = Math.min(1, this.rmbCharge + dt / RMB_CHARGE_DURATION_S);
+        this.worldSlashCharge = 0;
+      }
     } else if (!this.rmbHeld) {
       this.rmbCharge = 0;
+      this.worldSlashCharge = 0;
+      this.worldSlashCharging = false;
     }
 
     if (this.rmbReleasedCharge !== null && nowMs > this.rmbReleaseBufferUntilMs) {
       this.rmbReleasedCharge = null;
+    }
+
+    if (this.worldSlashReleased && nowMs > this.worldSlashReleaseBufferUntilMs) {
+      this.worldSlashReleased = false;
     }
 
     if (this.wheelAccum !== 0 && nowMs - this.lastWheelEventMs > WHEEL_ACCUM_EXPIRE_MS) {
@@ -151,6 +200,22 @@ export class InputManager {
 
   public getRmbCharge(): number {
     return this.rmbCharge;
+  }
+
+  public getWorldSlashCharge(): number {
+    return this.worldSlashCharge;
+  }
+
+  public isWorldSlashCharging(): boolean {
+    return this.worldSlashCharging;
+  }
+
+  public getFrameState(): InputFrameState {
+    return {
+      rmbCharge: this.rmbCharge,
+      worldSlashCharge: this.worldSlashCharge,
+      isWorldSlashCharging: this.worldSlashCharging,
+    };
   }
 
   public getMoveInput(uppercutTriggered = false, slamTriggered = false): MoveInput {
@@ -218,6 +283,27 @@ export class InputManager {
       this.rmbReleasedCharge = null;
       this.rmbReleaseBufferUntilMs = 0;
       return charge;
+    }
+    return null;
+  }
+
+  public consumeWorldSlashRelease(nowMs: number): boolean {
+    if (!this.active || !this.pointerLocked) return false;
+    if (this.worldSlashReleased && nowMs <= this.worldSlashReleaseBufferUntilMs) {
+      this.worldSlashReleased = false;
+      this.worldSlashReleaseBufferUntilMs = 0;
+      return true;
+    }
+    return false;
+  }
+
+  public consumeQueuedRmbAttack(nowMs: number): QueuedRmbAttack | null {
+    if (this.consumeWorldSlashRelease(nowMs)) {
+      return { kind: AttackKind.WorldSlash, charge: 1.0 };
+    }
+    const flashCharge = this.consumeRmbRelease(nowMs);
+    if (flashCharge !== null) {
+      return { kind: AttackKind.FlashWave, charge: flashCharge };
     }
     return null;
   }
@@ -356,6 +442,8 @@ export class InputManager {
       e.preventDefault();
       this.rmbHeld = true;
       this.rmbCharge = 0;
+      this.worldSlashCharge = 0;
+      this.worldSlashCharging = this.worldSlashAvailable;
     }
   };
 
@@ -365,11 +453,21 @@ export class InputManager {
     } else if (e.button === 2) {
       if (this.rmbHeld && this.active && this.pointerLocked) {
         const nowMs = performance.now();
-        this.rmbReleasedCharge = this.rmbCharge;
-        this.rmbReleaseBufferUntilMs = nowMs + 180;
+        if (this.worldSlashCharging) {
+          if (this.worldSlashAvailable && this.worldSlashCharge >= WORLD_SLASH_READY_THRESHOLD) {
+            this.worldSlashReleased = true;
+            this.worldSlashReleaseBufferUntilMs = nowMs + 240;
+          }
+          // Released early (< 0.99): cancel gracefully without firing so orb stays intact
+        } else {
+          this.rmbReleasedCharge = this.rmbCharge;
+          this.rmbReleaseBufferUntilMs = nowMs + 180;
+        }
       }
       this.rmbHeld = false;
       this.rmbCharge = 0;
+      this.worldSlashCharge = 0;
+      this.worldSlashCharging = false;
     }
   };
 

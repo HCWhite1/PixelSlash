@@ -1,19 +1,32 @@
-import { AttackKind, CURSOR_COLORS, MAX_NAME_LENGTH, RESPAWN_TIME_S } from '../../../shared/constants.js';
+import {
+  AttackKind,
+  CURSOR_COLORS,
+  CURSOR_COSMETICS,
+  MAX_NAME_LENGTH,
+  MAX_OVERHEALTH_HP,
+  RESPAWN_TIME_S,
+  VOID_RESPAWN_TIME_S,
+  WORLD_SLASH_CHARGE_S,
+  getKillstreakTier,
+} from '../../../shared/constants.js';
 import type { ConnectionStatus } from '../engine/netClient.js';
 import type { GameSettings, HudState } from '../types.js';
 
 const COLOR_NAMES: readonly string[] = [
-  'Cyber Cyan',
-  'Hot Magenta',
-  'Neon Violet',
-  'Acid Lime',
-  'Solar Gold',
-  'Laser Coral',
-  'Electric Blue',
-  'Pure Pixel White',
+  'CYBER CYAN',
+  'HOT MAGENTA',
+  'NEON VIOLET',
+  'ACID LIME',
+  'SOLAR GOLD',
+  'LASER CORAL',
+  'ELECTRIC BLUE',
+  'PIXEL WHITE',
 ];
 
 const CHARGE_CIRCUMFERENCE = 2 * Math.PI * 26;
+const WS_CHARGE_CIRCUMFERENCE = 2 * Math.PI * 52;
+const MAX_DASH_PIPS = 5;
+const STREAK_BANNER_TTL_MS = 2800;
 
 export interface HudCallbacks {
   onPlay: (name: string) => void;
@@ -22,6 +35,8 @@ export interface HudCallbacks {
   onSettingsChange: (partial: Partial<GameSettings>) => void;
   onNameChange: (name: string) => void;
   onToggleMute: () => void;
+  onSelectStyle: (styleId: number) => void;
+  onBuyStyle: (styleId: number) => void;
 }
 
 function hexToCss(hex: number): string {
@@ -51,6 +66,8 @@ function attackVerb(kind: number): string {
       return 'METEORED';
     case AttackKind.FlashNova:
       return 'NOVA-BLASTED';
+    case AttackKind.WorldSlash:
+      return 'WORLD-SLASHED';
     case 200:
       return 'CORE-BLASTED';
     case 255:
@@ -68,6 +85,12 @@ export class HudController {
   // Major containers
   private readonly menuOverlay: HTMLElement;
   private readonly hudLayer: HTMLElement;
+  private readonly flameVignetteEl: HTMLElement;
+  private readonly wsVignetteEl: HTMLElement;
+  private readonly streakBannerEl: HTMLElement;
+  private readonly streakBannerLabelEl: HTMLElement;
+  private readonly streakBannerSubEl: HTMLElement;
+  private readonly killcamOverlay: HTMLElement;
   private readonly deathOverlay: HTMLElement;
   private readonly settingsOverlay: HTMLElement;
   private readonly helpCard: HTMLElement;
@@ -77,20 +100,35 @@ export class HudController {
   private readonly menuConnPill: HTMLElement;
   private readonly menuConnText: HTMLElement;
   private readonly menuMuteBtn: HTMLButtonElement;
-  private readonly menuSwatches: HTMLButtonElement[] = [];
+  private readonly menuColorChip: HTMLElement;
+  private readonly menuColorNameEl: HTMLElement;
+  private readonly menuShopPtsEl: HTMLElement;
+  private readonly menuShopGridEl: HTMLElement;
+  private readonly menuShopToggleBtn: HTMLButtonElement;
 
   // Active HUD elements
+  private readonly crosshairWrapEl: HTMLElement;
   private readonly crosshairEl: HTMLElement;
   private readonly chargeRingEl: SVGSVGElement;
   private readonly chargeFgEl: SVGCircleElement;
+  private readonly wsRingEl: SVGSVGElement;
+  private readonly wsFgEl: SVGCircleElement;
+  private readonly wsReticleCueEl: HTMLElement;
+  private readonly wsBannerEl: HTMLElement;
+  private readonly airOrbPromptEl: HTMLElement;
   private readonly hitmarkerEl: HTMLElement;
 
   private readonly stateBadgesEl: HTMLElement;
+  private readonly streakPanelEl: HTMLElement;
+  private readonly streakTitleEl: HTMLElement;
+  private readonly streakBonusesEl: HTMLElement;
   private readonly speedRowEl: HTMLElement;
   private readonly speedValEl: HTMLElement;
   private readonly hpBoxEl: HTMLElement;
   private readonly hpValEl: HTMLElement;
   private readonly hpFillEl: HTMLElement;
+  private readonly shieldFillEl: HTMLElement;
+  private readonly dashPipsContainer: HTMLElement;
   private readonly dashPips: HTMLElement[] = [];
   private readonly dashRechargeFillEl: HTMLElement;
 
@@ -113,6 +151,15 @@ export class HudController {
   private readonly lbListEl: HTMLElement;
   private readonly killfeedEl: HTMLElement;
 
+  // Killcam overlay elements
+  private readonly kcRecBadgeEl: HTMLElement;
+  private readonly kcRecTextEl: HTMLElement;
+  private readonly kcSlowmoBadgeEl: HTMLElement;
+  private readonly kcKillerRowEl: HTMLElement;
+  private readonly kcProgressFillEl: HTMLElement;
+  private readonly kcTimerTextEl: HTMLElement;
+  private readonly kcModeTextEl: HTMLElement;
+
   // Death overlay elements
   private readonly deathKillerEl: HTMLElement;
   private readonly respawnFillEl: HTMLElement;
@@ -128,15 +175,29 @@ export class HudController {
   private readonly sfxRange: HTMLInputElement;
   private readonly sfxValEl: HTMLElement;
   private readonly settingsMuteBtn: HTMLButtonElement;
+  private readonly settingsColorNameEl: HTMLElement;
+  private readonly settingsShopPtsEl: HTMLElement;
+  private readonly settingsShopGridEl: HTMLElement;
+  private readonly settingsShopToggleBtn: HTMLButtonElement;
   private readonly pixelBtns: HTMLButtonElement[] = [];
-  private readonly settingsSwatches: HTMLButtonElement[] = [];
 
   // Diff caches to avoid DOM thrashing
   private lastLbKey = '';
   private lastKfKey = '';
   private lastTrickTimestamp = -1;
+  private lastStreakBannerTs = -1;
   private lastStyleRank = '';
   private lastStateBadgesKey = '';
+  private lastMaxDashes = -1;
+  private lastFlameLevel = -1;
+  private lastStreakHudKey = '';
+  private lastKcHeaderKey = '';
+  private lastNearAirOrb: 'jump' | 'dash' | 'boost' | null = null;
+  private lastHpTextKey = '';
+  private lastShopKey = '';
+  private menuShopOpen = true;
+  private settingsShopOpen = true;
+  private deathDurationS = RESPAWN_TIME_S;
   private slashAnimTimeout: number | null = null;
   private stylePopTimeout: number | null = null;
   private settingsOpen = false;
@@ -153,11 +214,16 @@ export class HudController {
     this.callbacks = callbacks;
 
     this.root.innerHTML = this.buildMarkup(initialName);
-    this.applyAccentColor(this.settings.cursorColorIndex);
 
     // Query containers
     this.menuOverlay = this.q('#ps-menu-overlay');
     this.hudLayer = this.q('#ps-hud');
+    this.flameVignetteEl = this.q('#ps-flame-vignette');
+    this.wsVignetteEl = this.q('#ps-ws-vignette');
+    this.streakBannerEl = this.q('#ps-streak-banner');
+    this.streakBannerLabelEl = this.q('#ps-streak-banner-label');
+    this.streakBannerSubEl = this.q('#ps-streak-banner-sub');
+    this.killcamOverlay = this.q('#ps-killcam-overlay');
     this.deathOverlay = this.q('#ps-death-overlay');
     this.settingsOverlay = this.q('#ps-settings-overlay');
     this.helpCard = this.q('#ps-help-card');
@@ -167,22 +233,38 @@ export class HudController {
     this.menuConnPill = this.q('#ps-menu-conn');
     this.menuConnText = this.q('#ps-menu-conn-text');
     this.menuMuteBtn = this.q<HTMLButtonElement>('#ps-menu-mute');
+    this.menuColorChip = this.q('#ps-menu-color-chip');
+    this.menuColorNameEl = this.q('#ps-menu-color-name');
+    this.menuShopPtsEl = this.q('#ps-menu-shop-pts');
+    this.menuShopGridEl = this.q('#ps-menu-shop-grid');
+    this.menuShopToggleBtn = this.q<HTMLButtonElement>('#ps-menu-shop-toggle');
 
     // Active HUD elements
+    this.crosshairWrapEl = this.q('#ps-crosshair-wrap');
     this.crosshairEl = this.q('#ps-crosshair');
     this.chargeRingEl = this.q<SVGSVGElement>('#ps-charge-ring');
     this.chargeFgEl = this.q<SVGCircleElement>('#ps-charge-fg');
+    this.wsRingEl = this.q<SVGSVGElement>('#ps-ws-ring');
+    this.wsFgEl = this.q<SVGCircleElement>('#ps-ws-fg');
+    this.wsReticleCueEl = this.q('#ps-ws-reticle-cue');
+    this.wsBannerEl = this.q('#ps-ws-banner');
+    this.airOrbPromptEl = this.q('#ps-air-orb-prompt');
     this.hitmarkerEl = this.q('#ps-hitmarker');
 
     this.stateBadgesEl = this.q('#ps-state-badges');
+    this.streakPanelEl = this.q('#ps-streak-panel');
+    this.streakTitleEl = this.q('#ps-streak-title');
+    this.streakBonusesEl = this.q('#ps-streak-bonuses');
     this.speedRowEl = this.q('#ps-speed-row');
     this.speedValEl = this.q('#ps-speed-val');
     this.hpBoxEl = this.q('#ps-hp-box');
     this.hpValEl = this.q('#ps-hp-val');
     this.hpFillEl = this.q('#ps-hp-fill');
+    this.shieldFillEl = this.q('#ps-shield-fill');
+    this.dashPipsContainer = this.q('#ps-dash-pips');
     this.dashRechargeFillEl = this.q('#ps-dash-recharge-fill');
 
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < MAX_DASH_PIPS; i++) {
       this.dashPips.push(this.q(`#ps-dash-pip-${i}`));
     }
 
@@ -205,6 +287,15 @@ export class HudController {
     this.lbListEl = this.q('#ps-lb-list');
     this.killfeedEl = this.q('#ps-killfeed');
 
+    // Killcam overlay
+    this.kcRecBadgeEl = this.q('#ps-kc-rec');
+    this.kcRecTextEl = this.q('#ps-kc-rec-text');
+    this.kcSlowmoBadgeEl = this.q('#ps-kc-slowmo');
+    this.kcKillerRowEl = this.q('#ps-kc-killer-row');
+    this.kcProgressFillEl = this.q('#ps-kc-progress-fill');
+    this.kcTimerTextEl = this.q('#ps-kc-timer-text');
+    this.kcModeTextEl = this.q('#ps-kc-mode-text');
+
     // Death overlay
     this.deathKillerEl = this.q('#ps-death-killer');
     this.respawnFillEl = this.q('#ps-respawn-fill');
@@ -220,9 +311,10 @@ export class HudController {
     this.sfxRange = this.q<HTMLInputElement>('#ps-set-sfx');
     this.sfxValEl = this.q('#ps-set-sfx-val');
     this.settingsMuteBtn = this.q<HTMLButtonElement>('#ps-set-mute');
-
-    this.mountSwatches(this.q('#ps-menu-swatches'), this.menuSwatches);
-    this.mountSwatches(this.q('#ps-set-swatches'), this.settingsSwatches);
+    this.settingsColorNameEl = this.q('#ps-set-color-name');
+    this.settingsShopPtsEl = this.q('#ps-settings-shop-pts');
+    this.settingsShopGridEl = this.q('#ps-settings-shop-grid');
+    this.settingsShopToggleBtn = this.q<HTMLButtonElement>('#ps-settings-shop-toggle');
 
     this.root.querySelectorAll<HTMLButtonElement>('[data-pixel-scale]').forEach((btn) => {
       this.pixelBtns.push(btn);
@@ -233,14 +325,80 @@ export class HudController {
     });
 
     this.bindEvents();
+    this.setAssignedColor(0, false);
     this.syncSettings(this.settings);
+    this.syncShop(0, [0], 0);
   }
 
   public showMenu(): void {
     this.menuOverlay.classList.remove('ps-hidden');
     this.hudLayer.classList.add('ps-hidden');
+    this.killcamOverlay.classList.add('ps-hidden');
     this.deathOverlay.classList.add('ps-hidden');
+    this.flameVignetteEl.className = 'ps-flame-vignette';
+    this.wsVignetteEl.style.opacity = '0';
+    this.lastFlameLevel = -1;
+    this.streakBannerEl.classList.remove('is-visible');
     this.hideSettings();
+  }
+
+  public syncShop(points: number, ownedStyles: readonly number[], equippedStyle: number): void {
+    const safePts = Math.max(0, Math.floor(points));
+    const ownedKey = ownedStyles.slice().sort((a, b) => a - b).join(',');
+    const key = `${safePts}|${equippedStyle}|${ownedKey}`;
+    if (key === this.lastShopKey) return;
+    this.lastShopKey = key;
+
+    const ptsLabel = `${safePts} PTS`;
+    this.menuShopPtsEl.textContent = ptsLabel;
+    this.settingsShopPtsEl.textContent = ptsLabel;
+
+    const ownedSet = new Set(ownedStyles);
+    const html = CURSOR_COSMETICS.map((item) => {
+      const isEquipped = equippedStyle === item.id;
+      const isOwned = ownedSet.has(item.id);
+      const canAfford = safePts >= item.cost;
+
+      let btnClass = 'ps-shop-btn';
+      let btnLabel = '';
+      let disabled = false;
+      let action = 'equip';
+
+      if (isEquipped) {
+        btnClass += ' is-equipped';
+        btnLabel = 'EQUIPPED';
+        disabled = true;
+      } else if (isOwned) {
+        btnClass += ' is-equip';
+        btnLabel = 'EQUIP';
+        action = 'equip';
+      } else {
+        btnClass += ' is-unlock';
+        btnLabel = item.cost === 0 ? 'UNLOCK (FREE)' : `UNLOCK (${item.cost} PTS)`;
+        action = 'buy';
+        disabled = !canAfford;
+      }
+
+      return `<div class="ps-shop-card${isEquipped ? ' is-equipped' : ''}">
+        <div>
+          <div class="ps-shop-card-top">
+            <span class="ps-shop-swatch" style="background:${item.badgeColor};box-shadow:0 0 8px ${item.badgeColor}"></span>
+            <span class="ps-shop-name">${escapeHtml(item.name)}</span>
+          </div>
+          <div class="ps-shop-desc">${escapeHtml(item.desc)}</div>
+        </div>
+        <button
+          type="button"
+          class="${btnClass}"
+          data-shop-action="${action}"
+          data-style-id="${item.id}"
+          ${disabled ? 'disabled' : ''}
+        >${btnLabel}</button>
+      </div>`;
+    }).join('');
+
+    this.menuShopGridEl.innerHTML = html;
+    this.settingsShopGridEl.innerHTML = html;
   }
 
   public enterGame(): void {
@@ -268,9 +426,21 @@ export class HudController {
     this.helpCard.classList.toggle('ps-hidden', !this.helpVisible);
   }
 
+  public setAssignedColor(colorIndex: number, assigned: boolean): void {
+    const safeIdx = Math.max(0, Math.min(CURSOR_COLORS.length - 1, colorIndex | 0));
+    const hex = CURSOR_COLORS[safeIdx] ?? CURSOR_COLORS[0];
+    const css = hexToCss(hex);
+    const label = COLOR_NAMES[safeIdx] ?? `NEON #${safeIdx + 1}`;
+
+    document.documentElement.style.setProperty('--ps-accent', css);
+
+    this.menuColorChip.classList.toggle('is-pending', !assigned);
+    this.menuColorNameEl.textContent = assigned ? label : 'AUTO-ASSIGNED';
+    this.settingsColorNameEl.textContent = assigned ? label : 'SOLO DEFAULT';
+  }
+
   public syncSettings(settings: GameSettings): void {
     this.settings = { ...settings };
-    this.applyAccentColor(settings.cursorColorIndex);
 
     this.sensRange.value = String(settings.sensitivity);
     this.sensValEl.textContent = `${settings.sensitivity.toFixed(2)}x`;
@@ -293,13 +463,6 @@ export class HudController {
     for (const btn of this.pixelBtns) {
       btn.classList.toggle('is-active', Number(btn.dataset.pixelScale) === settings.pixelScale);
     }
-
-    this.menuSwatches.forEach((el, idx) => {
-      el.classList.toggle('is-active', idx === settings.cursorColorIndex);
-    });
-    this.settingsSwatches.forEach((el, idx) => {
-      el.classList.toggle('is-active', idx === settings.cursorColorIndex);
-    });
   }
 
   public setConnectionStatus(status: ConnectionStatus, playerCount: number): void {
@@ -324,13 +487,14 @@ export class HudController {
 
   public setDeathInfo(killerName: string, killerColorHex: number, attackKind: number): void {
     const color = hexToCss(killerColorHex);
-    const verb = killerName === 'THE VOID' ? 'CONSUMED BY' : `${attackVerb(attackKind)} BY`;
+    const isVoid = attackKind === 255 || killerName === 'THE VOID';
+    this.deathDurationS = isVoid ? VOID_RESPAWN_TIME_S : RESPAWN_TIME_S;
+    const verb = isVoid ? 'CONSUMED BY' : `${attackVerb(attackKind)} BY`;
     this.deathKillerEl.innerHTML = `${verb} <span style="color:${color}">${escapeHtml(killerName)}</span>`;
   }
 
   public triggerCrosshairSlash(kind: number): void {
     this.crosshairEl.classList.remove('is-slash-0', 'is-slash-1', 'is-slash-2', 'is-heavy');
-    // Force reflow for crisp re-trigger
     void this.crosshairEl.offsetWidth;
 
     if (kind === AttackKind.Slash1) {
@@ -353,13 +517,147 @@ export class HudController {
   }
 
   public update(state: HudState, nowMs: number): void {
-    // 1. Crosshair RMB Charge Ring
-    const charging = state.rmbCharge > 0.01;
-    this.chargeRingEl.classList.toggle('is-charging', charging);
-    this.chargeRingEl.classList.toggle('is-max', state.rmbCharge >= 0.96);
-    if (charging) {
-      const offset = CHARGE_CIRCUMFERENCE * (1 - Math.min(1, state.rmbCharge));
-      this.chargeFgEl.style.strokeDashoffset = offset.toFixed(2);
+    const killcamActive = Boolean(state.killcam && state.killcam.active);
+
+    // Keep standard gameplay HUD cleanly hidden during active killcam so center 3D replay is unobstructed
+    this.hudLayer.classList.toggle('ps-hidden', killcamActive);
+    this.crosshairWrapEl.classList.toggle('ps-hidden', state.dead || killcamActive);
+
+    // Fiery screen border pulse on killstreaks
+    const targetFlame = !state.dead && !killcamActive ? Math.max(0, Math.min(4, state.killstreakFlameLevel)) : 0;
+    if (targetFlame !== this.lastFlameLevel) {
+      this.lastFlameLevel = targetFlame;
+      this.flameVignetteEl.className =
+        targetFlame >= 1 ? `ps-flame-vignette is-flame-${targetFlame}` : 'ps-flame-vignette';
+    }
+
+    // Top-center Killstreak Tier-Up Banner
+    if (
+      state.killstreakBanner &&
+      !killcamActive &&
+      nowMs - state.killstreakBanner.timestamp < STREAK_BANNER_TTL_MS
+    ) {
+      if (state.killstreakBanner.timestamp !== this.lastStreakBannerTs) {
+        this.lastStreakBannerTs = state.killstreakBanner.timestamp;
+        this.streakBannerEl.style.color = state.killstreakBanner.color;
+        this.streakBannerLabelEl.textContent = state.killstreakBanner.label;
+        this.streakBannerSubEl.textContent = state.killstreakBanner.sublabel;
+        this.streakBannerEl.classList.remove('is-visible');
+        void this.streakBannerEl.offsetWidth;
+        this.streakBannerEl.classList.add('is-visible');
+      }
+    } else {
+      this.streakBannerEl.classList.remove('is-visible');
+    }
+
+    // Killcam Overlay vs Standard Death Overlay
+    if (killcamActive && state.killcam) {
+      this.wsVignetteEl.style.opacity = '0';
+      const kc = state.killcam;
+      this.killcamOverlay.classList.remove('ps-hidden');
+      this.killcamOverlay.classList.toggle('is-slowmo', kc.slowMo);
+      this.deathOverlay.classList.add('ps-hidden');
+
+      this.kcRecBadgeEl.classList.toggle('is-live', !kc.isReplay);
+      this.kcRecTextEl.textContent = kc.isReplay ? 'REC // KILLCAM REPLAY' : 'LIVE CAM // KILLCAM';
+      this.kcSlowmoBadgeEl.classList.toggle('ps-hidden', !kc.slowMo);
+
+      const kcKey = `${kc.killerName}|${kc.killerColor}|${kc.killerStreak}|${kc.attackKind}`;
+      if (kcKey !== this.lastKcHeaderKey) {
+        this.lastKcHeaderKey = kcKey;
+        const killerCss = hexToCss(kc.killerColor);
+        const tier = getKillstreakTier(kc.killerStreak);
+        const streakTag =
+          kc.killerStreak >= 2
+            ? `<span class="ps-kc-streak-tag" style="color:${tier.color}">🔥 ${
+                tier.name ? `${tier.name} ` : ''
+              }x${kc.killerStreak}</span>`
+            : '';
+        this.kcKillerRowEl.innerHTML = `
+          <span class="ps-kc-verb">${attackVerb(kc.attackKind)} BY</span>
+          <span class="ps-kc-killer-name" style="color:${killerCss}">${escapeHtml(kc.killerName)}</span>
+          ${streakTag}
+        `;
+      }
+
+      const pct = Math.max(0, Math.min(100, (kc.remainingS / Math.max(0.1, kc.durationS)) * 100));
+      this.kcProgressFillEl.style.width = `${pct.toFixed(1)}%`;
+      this.kcTimerTextEl.textContent = `RESPAWNING IN ${kc.remainingS.toFixed(1)}s`;
+      this.kcModeTextEl.textContent = kc.slowMo
+        ? '0.5X IMPACT SLOW-MO'
+        : kc.isReplay
+          ? '5.0S REPLAY FEED'
+          : 'LIVE TRACKING FEED';
+      return;
+    }
+
+    this.killcamOverlay.classList.add('ps-hidden');
+
+    // 1. Crosshair Charge Rings (World Slash 5s big ring vs standard Flash Wave ring)
+    const wsCharging = !state.dead && state.hasWorldSlash && state.worldSlashCharge > 0.005;
+    const wsReady = wsCharging && state.worldSlashCharge >= 0.99;
+
+    if (wsCharging) {
+      this.chargeRingEl.classList.remove('is-charging', 'is-max');
+      this.wsRingEl.classList.add('is-charging');
+      this.wsRingEl.classList.toggle('is-ready', wsReady);
+      const wsOffset = WS_CHARGE_CIRCUMFERENCE * (1 - Math.min(1, state.worldSlashCharge));
+      this.wsFgEl.style.strokeDashoffset = wsOffset.toFixed(2);
+      this.wsVignetteEl.style.opacity = (0.14 + state.worldSlashCharge * 0.86).toFixed(2);
+
+      this.wsReticleCueEl.classList.remove('ps-hidden');
+      this.wsReticleCueEl.classList.toggle('is-ready', wsReady);
+      if (wsReady) {
+        this.wsReticleCueEl.textContent = 'READY — RELEASE RMB TO CLEAVE!';
+      } else {
+        const pct = Math.round(state.worldSlashCharge * 100);
+        this.wsReticleCueEl.textContent = `HOLD RMB ${WORLD_SLASH_CHARGE_S.toFixed(1)}s TO CHARGE // ${pct}%`;
+      }
+    } else {
+      this.wsRingEl.classList.remove('is-charging', 'is-ready');
+      this.wsReticleCueEl.classList.add('ps-hidden');
+      this.wsVignetteEl.style.opacity = '0';
+
+      const charging = !state.dead && state.rmbCharge > 0.01;
+      this.chargeRingEl.classList.toggle('is-charging', charging);
+      this.chargeRingEl.classList.toggle('is-max', state.rmbCharge >= 0.96);
+      if (charging) {
+        const offset = CHARGE_CIRCUMFERENCE * (1 - Math.min(1, state.rmbCharge));
+        this.chargeFgEl.style.strokeDashoffset = offset.toFixed(2);
+      }
+    }
+
+    // World Slash Acquired Banner above bottom-center abilities
+    if (state.hasWorldSlash && !state.dead) {
+      this.wsBannerEl.classList.remove('ps-hidden');
+      this.wsBannerEl.classList.toggle('is-ready', wsReady);
+      if (wsReady) {
+        this.wsBannerEl.textContent = '⚡ READY — RELEASE RMB TO CLEAVE!';
+      } else if (wsCharging) {
+        const secs = (state.worldSlashCharge * WORLD_SLASH_CHARGE_S).toFixed(1);
+        this.wsBannerEl.textContent = `⚡ CHARGING WORLD SLASH ${secs}s / ${WORLD_SLASH_CHARGE_S.toFixed(1)}s`;
+      } else {
+        this.wsBannerEl.textContent = `⚡ WORLD SLASH ORB ACQUIRED — HOLD RMB ${WORLD_SLASH_CHARGE_S.toFixed(1)}s`;
+      }
+    } else {
+      this.wsBannerEl.classList.add('ps-hidden');
+    }
+
+    // Geometry Dash Aerial Orb Floating Reticle Prompt
+    const orbKind = !state.dead ? state.nearAirOrb : null;
+    if (orbKind !== this.lastNearAirOrb) {
+      this.lastNearAirOrb = orbKind;
+      if (orbKind) {
+        this.airOrbPromptEl.className = `ps-air-orb-prompt is-${orbKind}`;
+        this.airOrbPromptEl.textContent =
+          orbKind === 'jump'
+            ? '[SPACE] ORB JUMP'
+            : orbKind === 'dash'
+              ? '[SPACE] ORB DASH'
+              : '[SPACE] SKY BOOST';
+      } else {
+        this.airOrbPromptEl.className = 'ps-air-orb-prompt ps-hidden';
+      }
     }
 
     // 2. Hitmarker
@@ -367,7 +665,7 @@ export class HudController {
     this.hitmarkerEl.classList.toggle('is-active', showHm && !state.hitmarkerKill);
     this.hitmarkerEl.classList.toggle('is-kill', showHm && state.hitmarkerKill);
 
-    // 3. Speedometer & Movement state pills
+    // 3. Speedometer, Movement State Pills & Active Killstreak Tier Badge
     this.speedValEl.textContent = state.speed.toFixed(1).padStart(4, '0');
     this.speedRowEl.classList.toggle('is-overdrive', state.speed >= 25);
 
@@ -386,14 +684,51 @@ export class HudController {
       this.stateBadgesEl.innerHTML = html;
     }
 
-    // 4. HP & Dash pips
-    const hpClamped = Math.max(0, Math.min(state.maxHp, Math.round(state.hp)));
-    const hpPct = state.maxHp > 0 ? (hpClamped / state.maxHp) * 100 : 0;
-    this.hpValEl.textContent = `${hpClamped}/${state.maxHp}`;
-    this.hpFillEl.style.width = `${hpPct.toFixed(1)}%`;
-    this.hpBoxEl.classList.toggle('is-low-hp', hpClamped > 0 && hpClamped <= 30);
+    const streakHudKey = `${state.streak}|${state.killstreakTierName}|${state.killstreakColor}|${state.killstreakBonusText}`;
+    if (streakHudKey !== this.lastStreakHudKey) {
+      this.lastStreakHudKey = streakHudKey;
+      if (state.killstreakFlameLevel >= 1 && state.killstreakTierName) {
+        this.streakPanelEl.classList.remove('ps-hidden');
+        this.streakPanelEl.style.borderColor = state.killstreakColor;
+        this.streakTitleEl.style.color = state.killstreakColor;
+        this.streakTitleEl.textContent = `🔥 ${state.killstreakTierName} (x${state.streak})`;
+        this.streakBonusesEl.textContent = state.killstreakBonusText;
+      } else {
+        this.streakPanelEl.classList.add('ps-hidden');
+      }
+    }
 
-    for (let i = 0; i < this.dashPips.length; i++) {
+    // 4. HP + Shield Overhealth (up to 250) & Dynamic Dash Pips (up to 5)
+    const rawHp = Math.max(0, Math.min(MAX_OVERHEALTH_HP, Math.round(state.hp)));
+    const baseHp = Math.min(state.maxHp, rawHp);
+    const shieldHp = Math.max(0, rawHp - state.maxHp);
+    const hpPct = state.maxHp > 0 ? (baseHp / state.maxHp) * 100 : 0;
+    const maxShield = Math.max(1, MAX_OVERHEALTH_HP - state.maxHp);
+    const shieldPct = Math.min(100, (shieldHp / maxShield) * 100);
+
+    const hpTextKey = `${rawHp}|${state.maxHp}|${shieldHp}`;
+    if (hpTextKey !== this.lastHpTextKey) {
+      this.lastHpTextKey = hpTextKey;
+      if (shieldHp > 0) {
+        this.hpValEl.innerHTML = `${rawHp} <span class="ps-shield-badge">// +${shieldHp} SHIELD</span>`;
+      } else {
+        this.hpValEl.textContent = `${baseHp}/${state.maxHp}`;
+      }
+    }
+    this.hpFillEl.style.width = `${hpPct.toFixed(1)}%`;
+    this.shieldFillEl.style.width = `${shieldPct.toFixed(1)}%`;
+    this.hpBoxEl.classList.toggle('is-shielded', shieldHp > 0);
+    this.hpBoxEl.classList.toggle('is-low-hp', rawHp > 0 && rawHp <= 30);
+
+    const clampedMaxDashes = Math.max(1, Math.min(MAX_DASH_PIPS, state.maxDashes));
+    if (clampedMaxDashes !== this.lastMaxDashes) {
+      this.lastMaxDashes = clampedMaxDashes;
+      this.dashPipsContainer.style.gridTemplateColumns = `repeat(${clampedMaxDashes}, 1fr)`;
+      for (let i = 0; i < this.dashPips.length; i++) {
+        this.dashPips[i].classList.toggle('ps-hidden', i >= clampedMaxDashes);
+      }
+    }
+    for (let i = 0; i < clampedMaxDashes; i++) {
       this.dashPips[i].classList.toggle('is-ready', i < state.dashes);
     }
     this.dashRechargeFillEl.style.width = `${Math.round(state.dashRechargePct * 100)}%`;
@@ -454,7 +789,7 @@ export class HudController {
         .map((entry, idx) => {
           const color = hexToCss(entry.colorHex);
           const botTag = entry.isBot ? `<span class="ps-lb-bot">BOT</span>` : '';
-          const streakStr = entry.streak >= 3 ? ` 🔥${entry.streak}` : '';
+          const streakStr = entry.streak >= 2 ? ` 🔥${entry.streak}` : '';
           return `<div class="ps-lb-row${entry.isSelf ? ' is-self' : ''}">
             <span class="ps-lb-rank">#${idx + 1}</span>
             <span class="ps-lb-dot" style="background:${color};box-shadow:0 0 6px ${color}"></span>
@@ -485,10 +820,12 @@ export class HudController {
         .join('');
     }
 
-    // 10. Death Overlay
+    // 10. Sync shop state (diff-guarded) & Standard Death Overlay
+    this.syncShop(state.points, state.ownedStyles, state.equippedStyle);
+
     if (state.dead) {
       this.deathOverlay.classList.remove('ps-hidden');
-      const pct = Math.max(0, Math.min(100, (state.respawnTimer / RESPAWN_TIME_S) * 100));
+      const pct = Math.max(0, Math.min(100, (state.respawnTimer / Math.max(0.1, this.deathDurationS)) * 100));
       this.respawnFillEl.style.width = `${pct.toFixed(1)}%`;
       this.respawnTextEl.textContent =
         state.respawnTimer > 0.05
@@ -514,28 +851,6 @@ export class HudController {
       this.styleBoxEl.classList.remove('is-pop');
       this.stylePopTimeout = null;
     }, 120);
-  }
-
-  private applyAccentColor(colorIndex: number): void {
-    const hex = CURSOR_COLORS[colorIndex] ?? CURSOR_COLORS[0];
-    document.documentElement.style.setProperty('--ps-accent', hexToCss(hex));
-  }
-
-  private mountSwatches(container: HTMLElement, out: HTMLButtonElement[]): void {
-    CURSOR_COLORS.forEach((hex, idx) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'ps-swatch';
-      const css = hexToCss(hex);
-      btn.style.background = css;
-      btn.style.color = css;
-      btn.title = COLOR_NAMES[idx] ?? `Color ${idx + 1}`;
-      btn.addEventListener('click', () => {
-        this.callbacks.onSettingsChange({ cursorColorIndex: idx });
-      });
-      container.appendChild(btn);
-      out.push(btn);
-    });
   }
 
   private bindEvents(): void {
@@ -575,6 +890,33 @@ export class HudController {
     this.sfxRange.addEventListener('input', () => {
       this.callbacks.onSettingsChange({ sfxVolume: parseFloat(this.sfxRange.value) / 100 });
     });
+
+    const handleShopClick = (e: MouseEvent) => {
+      const target = e.target instanceof Element ? e.target.closest<HTMLButtonElement>('[data-shop-action]') : null;
+      if (!target || target.disabled) return;
+      const styleId = Number(target.dataset.styleId);
+      if (!Number.isFinite(styleId)) return;
+      if (target.dataset.shopAction === 'buy') {
+        this.callbacks.onBuyStyle(styleId);
+      } else if (target.dataset.shopAction === 'equip') {
+        this.callbacks.onSelectStyle(styleId);
+      }
+    };
+
+    this.menuShopGridEl.addEventListener('click', handleShopClick);
+    this.settingsShopGridEl.addEventListener('click', handleShopClick);
+
+    this.menuShopToggleBtn.addEventListener('click', () => {
+      this.menuShopOpen = !this.menuShopOpen;
+      this.menuShopGridEl.classList.toggle('ps-hidden', !this.menuShopOpen);
+      this.menuShopToggleBtn.textContent = this.menuShopOpen ? 'HIDE' : 'OPEN';
+    });
+
+    this.settingsShopToggleBtn.addEventListener('click', () => {
+      this.settingsShopOpen = !this.settingsShopOpen;
+      this.settingsShopGridEl.classList.toggle('ps-hidden', !this.settingsShopOpen);
+      this.settingsShopToggleBtn.textContent = this.settingsShopOpen ? 'HIDE' : 'OPEN';
+    });
   }
 
   private getSanitizedName(): string {
@@ -593,6 +935,14 @@ export class HudController {
   private buildMarkup(initialName: string): string {
     return `
       <div class="ps-scanlines"></div>
+      <div id="ps-flame-vignette" class="ps-flame-vignette"></div>
+      <div id="ps-ws-vignette" class="ps-ws-vignette"></div>
+
+      <!-- TOP-CENTER KILLSTREAK TIER-UP BANNER -->
+      <div id="ps-streak-banner" class="ps-streak-banner">
+        <div id="ps-streak-banner-label" class="ps-streak-banner-label"></div>
+        <div id="ps-streak-banner-sub" class="ps-streak-banner-sub"></div>
+      </div>
 
       <!-- DROP-IN MENU -->
       <div id="ps-menu-overlay" class="ps-menu-overlay">
@@ -625,20 +975,35 @@ export class HudController {
               />
             </div>
             <div>
-              <span class="ps-label">CURSOR COLOR</span>
-              <div id="ps-menu-swatches" class="ps-swatches"></div>
+              <span class="ps-label">ASSIGNED NEON</span>
+              <div id="ps-menu-color-chip" class="ps-color-chip is-pending">
+                <span class="ps-color-chip-dot"></span>
+                <span id="ps-menu-color-name">AUTO-ASSIGNED</span>
+              </div>
             </div>
           </div>
 
           <div class="ps-controls-grid">
             <div class="ps-ctrl-item"><span>Move (AZERTY/QWERTY)</span><span class="ps-kbd">ZQSD / WASD</span></div>
             <div class="ps-ctrl-item"><span>3-Hit Slash</span><span class="ps-kbd">LMB</span></div>
-            <div class="ps-ctrl-item"><span>Jump / Wall-Kick</span><span class="ps-kbd">SPACE</span></div>
-            <div class="ps-ctrl-item"><span>Flash Wave (Charge)</span><span class="ps-kbd">RMB</span></div>
-            <div class="ps-ctrl-item"><span>Dash (x3)</span><span class="ps-kbd">SHIFT / E</span></div>
+            <div class="ps-ctrl-item"><span>Jump / Air Orbs</span><span class="ps-kbd">SPACE</span></div>
+            <div class="ps-ctrl-item"><span>Flash / World Slash (5s)</span><span class="ps-kbd">HOLD RMB</span></div>
+            <div class="ps-ctrl-item"><span>Dash (x3+)</span><span class="ps-kbd">SHIFT / E</span></div>
             <div class="ps-ctrl-item"><span>Uppercut Launch</span><span class="ps-kbd">MOLETTE ↑ / Q</span></div>
             <div class="ps-ctrl-item"><span>Slide / Dash-Slide</span><span class="ps-kbd">CTRL / C</span></div>
             <div class="ps-ctrl-item"><span>Meteor Slam / Nova</span><span class="ps-kbd">MOLETTE ↓ / F</span></div>
+          </div>
+
+          <div class="ps-shop-section">
+            <div class="ps-shop-head">
+              <div class="ps-shop-title-wrap">
+                <span class="ps-shop-title">CURSOR SHOP</span>
+                <span id="ps-menu-shop-pts" class="ps-shop-pts-pill">0 PTS</span>
+                <span class="ps-shop-sub">1 KILL = 1 PT</span>
+              </div>
+              <button id="ps-menu-shop-toggle" type="button" class="ps-shop-toggle-btn">HIDE</button>
+            </div>
+            <div id="ps-menu-shop-grid" class="ps-shop-grid"></div>
           </div>
 
           <button id="ps-play-btn" type="button" class="ps-play-btn">DROP IN [CLICK]</button>
@@ -666,7 +1031,11 @@ export class HudController {
         </div>
 
         <!-- Center Dynamic Crosshair -->
-        <div class="ps-crosshair-wrap">
+        <div id="ps-crosshair-wrap" class="ps-crosshair-wrap">
+          <svg id="ps-ws-ring" class="ps-ws-charge-ring" viewBox="0 0 120 120">
+            <circle class="ps-ws-charge-bg" cx="60" cy="60" r="52"></circle>
+            <circle id="ps-ws-fg" class="ps-ws-charge-fg" cx="60" cy="60" r="52"></circle>
+          </svg>
           <svg id="ps-charge-ring" class="ps-charge-ring" viewBox="0 0 72 72">
             <circle class="ps-charge-bg" cx="36" cy="36" r="26"></circle>
             <circle id="ps-charge-fg" class="ps-charge-fg" cx="36" cy="36" r="26"></circle>
@@ -685,10 +1054,16 @@ export class HudController {
             <span class="ps-hm-line ps-hm-4"></span>
           </div>
         </div>
+        <div id="ps-air-orb-prompt" class="ps-air-orb-prompt ps-hidden"></div>
+        <div id="ps-ws-reticle-cue" class="ps-ws-reticle-cue ps-hidden"></div>
 
-        <!-- Bottom-Left Vitals & Speed -->
+        <!-- Bottom-Left Vitals, Killstreak Tier & Speed -->
         <div class="ps-bottom-left">
           <div id="ps-state-badges" class="ps-state-badges"></div>
+          <div id="ps-streak-panel" class="ps-streak-panel ps-hidden">
+            <div id="ps-streak-title" class="ps-streak-title"></div>
+            <div id="ps-streak-bonuses" class="ps-streak-bonuses"></div>
+          </div>
           <div id="ps-speed-row" class="ps-speed-row">
             <span id="ps-speed-val" class="ps-speed-val">00.0</span>
             <span class="ps-speed-unit">M/S</span>
@@ -701,12 +1076,15 @@ export class HudController {
             </div>
             <div class="ps-hp-track">
               <div id="ps-hp-fill" class="ps-hp-fill"></div>
+              <div id="ps-shield-fill" class="ps-shield-fill"></div>
             </div>
             <div class="ps-dash-row">
-              <div class="ps-dash-pips">
+              <div id="ps-dash-pips" class="ps-dash-pips">
                 <div id="ps-dash-pip-0" class="ps-dash-pip is-ready"></div>
                 <div id="ps-dash-pip-1" class="ps-dash-pip is-ready"></div>
                 <div id="ps-dash-pip-2" class="ps-dash-pip is-ready"></div>
+                <div id="ps-dash-pip-3" class="ps-dash-pip is-bonus ps-hidden"></div>
+                <div id="ps-dash-pip-4" class="ps-dash-pip is-bonus ps-hidden"></div>
               </div>
               <div class="ps-dash-recharge-track">
                 <div id="ps-dash-recharge-fill" class="ps-dash-recharge-fill"></div>
@@ -717,6 +1095,7 @@ export class HudController {
 
         <!-- Bottom-Center Flow & Wheel Cooldowns -->
         <div class="ps-bottom-center">
+          <div id="ps-ws-banner" class="ps-ws-banner ps-hidden"></div>
           <div class="ps-ability-row">
             <div id="ps-ab-up" class="ps-ability-tile is-ready">
               <div id="ps-ab-up-mask" class="ps-ability-cd-mask"></div>
@@ -768,7 +1147,39 @@ export class HudController {
         </div>
       </div>
 
-      <!-- DEATH OVERLAY -->
+      <!-- CYBERPUNK CRT KILLCAM OVERLAY (NON-BLOCKING TOP/BOTTOM BARS) -->
+      <div id="ps-killcam-overlay" class="ps-killcam-overlay ps-hidden">
+        <span class="ps-kc-bracket tl"></span>
+        <span class="ps-kc-bracket tr"></span>
+        <span class="ps-kc-bracket bl"></span>
+        <span class="ps-kc-bracket br"></span>
+
+        <div class="ps-kc-top-bar">
+          <div class="ps-kc-top-left">
+            <div id="ps-kc-rec" class="ps-kc-rec">
+              <span class="ps-kc-rec-dot"></span>
+              <span id="ps-kc-rec-text">REC // KILLCAM REPLAY</span>
+            </div>
+            <span id="ps-kc-slowmo" class="ps-kc-slowmo ps-hidden">SLOW-MO 0.5X</span>
+          </div>
+          <span class="ps-kc-cam-tag">CRT-FEED // 20HZ CAPTURE</span>
+        </div>
+
+        <div class="ps-kc-bottom-bar">
+          <div id="ps-kc-killer-row" class="ps-kc-killer-row"></div>
+          <div class="ps-kc-timer-wrap">
+            <div class="ps-kc-progress-track">
+              <div id="ps-kc-progress-fill" class="ps-kc-progress-fill"></div>
+            </div>
+            <div class="ps-kc-timer">
+              <span id="ps-kc-timer-text">RESPAWNING IN 5.0s</span>
+              <span id="ps-kc-mode-text">5.0S REPLAY FEED</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- STANDARD DEATH OVERLAY (VOID / SELF-KILL) -->
       <div id="ps-death-overlay" class="ps-death-overlay ps-hidden">
         <div class="ps-death-card">
           <h2 class="ps-death-title">SYSTEM SHATTERED</h2>
@@ -776,7 +1187,7 @@ export class HudController {
           <div class="ps-respawn-track">
             <div id="ps-respawn-fill" class="ps-respawn-fill"></div>
           </div>
-          <div id="ps-respawn-text" class="ps-respawn-text">RESPAWNING IN 1.6s</div>
+          <div id="ps-respawn-text" class="ps-respawn-text">RESPAWNING IN 1.8s</div>
         </div>
       </div>
 
@@ -833,9 +1244,24 @@ export class HudController {
 
           <div class="ps-setting-group">
             <div class="ps-setting-head">
-              <span>CURSOR COLOR</span>
+              <span>ASSIGNED NEON COLOR</span>
+              <div class="ps-settings-color-chip">
+                <span class="ps-color-chip-dot"></span>
+                <span id="ps-set-color-name">AUTO-ASSIGNED</span>
+              </div>
             </div>
-            <div id="ps-set-swatches" class="ps-swatches"></div>
+          </div>
+
+          <div class="ps-shop-section">
+            <div class="ps-shop-head">
+              <div class="ps-shop-title-wrap">
+                <span class="ps-shop-title">CURSOR SHOP</span>
+                <span id="ps-settings-shop-pts" class="ps-shop-pts-pill">0 PTS</span>
+                <span class="ps-shop-sub">1 KILL = 1 PT</span>
+              </div>
+              <button id="ps-settings-shop-toggle" type="button" class="ps-shop-toggle-btn">HIDE</button>
+            </div>
+            <div id="ps-settings-shop-grid" class="ps-shop-grid"></div>
           </div>
 
           <div class="ps-settings-actions">

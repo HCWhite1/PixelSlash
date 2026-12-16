@@ -194,7 +194,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServer {
   const httpServer = createServer();
   const game = new PixelSlashServer({
     server: httpServer,
-    enableBots: options.enableBots ?? true,
+    enableBots: options.enableBots ?? false,
     maxPlayers: options.maxPlayers,
   });
 

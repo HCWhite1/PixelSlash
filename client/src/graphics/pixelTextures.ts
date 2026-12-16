@@ -587,6 +587,176 @@ export function getSlashTexture(): THREE.CanvasTexture {
   );
 }
 
+// ---- surface decals (slash scars / scorch craters) ------------------------------------------------
+
+/** heat class -> [css colour, alpha]. 0 = empty. Higher class = hotter and wins on overlap. */
+const HEAT_PALETTE: readonly (readonly [string, number])[] = [
+  ['#000000', 0],
+  ['#1a0f12', 0.8], // 1 soot
+  ['#2c1812', 0.95], // 2 charred edge
+  ['#b8300c', 0.97], // 3 ember red
+  ['#ff8a1e', 1], // 4 molten orange
+  ['#fff4c0', 1], // 5 white-hot core
+];
+
+function heatSet(cls: Uint8Array, w: number, x: number, y: number, c: number): void {
+  if (x < 0 || y < 0 || x >= w || y >= w) return;
+  const i = y * w + x;
+  if (c === 1) {
+    if (cls[i] === 0) cls[i] = 1;
+  } else if (c > cls[i]) {
+    cls[i] = c;
+  }
+}
+
+function heatFlush(ctx: CanvasRenderingContext2D, cls: Uint8Array, w: number, h: number): void {
+  ctx.clearRect(0, 0, w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const c = cls[y * w + x];
+      if (c === 0) continue;
+      const [col, a] = HEAT_PALETTE[c];
+      ctx.globalAlpha = a;
+      px(ctx, x, y, col);
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+/**
+ * 32x32 glowing slash gash: white-hot core, molten orange / ember halves and jagged charred cyber edges.
+ * Colour channel is tinted per-instance (white-hot -> orange -> char); alpha channel carries the shape.
+ */
+export function getSlashScarTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(6161);
+      const cls = new Uint8Array(w * h);
+      const ax = 3;
+      const ay = 27;
+      const bx = 28;
+      const by = 5;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const len = Math.hypot(dx, dy);
+      const ux = dx / len;
+      const uy = dy / len;
+      const nx = -uy;
+      const ny = ux;
+      const steps = Math.ceil(len * 1.5);
+      let off = 0;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        off += (rnd() - 0.5) * 1.2;
+        off *= 0.82;
+        const taper = Math.pow(Math.max(0, Math.sin(Math.PI * t)), 0.6);
+        const half = 0.7 + taper * 3.1 + (rnd() - 0.5) * 0.8;
+        const cx = ax + dx * t + nx * off;
+        const cy = ay + dy * t + ny * off;
+        const span = Math.ceil(half) + 2;
+        for (let k = -span; k <= span; k++) {
+          const d = Math.abs(k);
+          const x = Math.round(cx + nx * k);
+          const y = Math.round(cy + ny * k);
+          if (d <= half * 0.26) heatSet(cls, w, x, y, 5);
+          else if (d <= half * 0.5) heatSet(cls, w, x, y, 4);
+          else if (d <= half * 0.75) heatSet(cls, w, x, y, 3);
+          else if (d <= half + 0.4) heatSet(cls, w, x, y, 2);
+          else if (d <= half + 1.5 && rnd() < 0.5) heatSet(cls, w, x, y, 1);
+        }
+      }
+      // side fractures branching off the gash
+      for (let b = 0; b < 5; b++) {
+        const t = 0.18 + rnd() * 0.64;
+        const side = rnd() < 0.5 ? -1 : 1;
+        let x = ax + dx * t;
+        let y = ay + dy * t;
+        const ang = Math.atan2(ny * side, nx * side) + (rnd() - 0.5) * 0.9;
+        const bl = 3 + Math.floor(rnd() * 5);
+        for (let s = 0; s < bl; s++) {
+          x += Math.cos(ang + (rnd() - 0.5) * 0.9);
+          y += Math.sin(ang + (rnd() - 0.5) * 0.9);
+          const xi = Math.round(x);
+          const yi = Math.round(y);
+          heatSet(cls, w, xi, yi, s < bl - 2 ? 4 : 3);
+          if (s % 2 === 0) {
+            heatSet(cls, w, xi + 1, yi, 2);
+            heatSet(cls, w, xi, yi + 1, 2);
+          }
+        }
+      }
+      // flying hot specks
+      for (let s = 0; s < 9; s++) {
+        const t = rnd();
+        const o = (rnd() - 0.5) * 11;
+        heatSet(cls, w, Math.round(ax + dx * t + nx * o), Math.round(ay + dy * t + ny * o), rnd() < 0.5 ? 5 : 4);
+      }
+      heatFlush(ctx, cls, w, h);
+    },
+    false,
+    'scar:slash'
+  );
+}
+
+/** 32x32 radial burn crater: charred dithered rim, molten pit and glowing radial cracks. */
+export function getScorchCraterTexture(): THREE.CanvasTexture {
+  return makeTexture(
+    32,
+    32,
+    (ctx, w, h) => {
+      const rnd = mulberry32(9393);
+      const cls = new Uint8Array(w * h);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const r = Math.hypot(x - 15.5, y - 15.5) + (rnd() - 0.5) * 2.2;
+          if (r < 2.4) heatSet(cls, w, x, y, 4);
+          else if (r < 9) heatSet(cls, w, x, y, 2);
+          else if (r < 12.5) {
+            if (bayer(x, y) < 0.8) heatSet(cls, w, x, y, 2);
+            else heatSet(cls, w, x, y, 1);
+          } else if (r < 15.4) {
+            if (bayer(x, y) < 0.55 * (1 - (r - 12.5) / 3)) heatSet(cls, w, x, y, 1);
+          }
+        }
+      }
+      // radial glowing cracks (with forks)
+      const walk = (sx: number, sy: number, ang0: number, steps: number, depth: number): void => {
+        let x = sx;
+        let y = sy;
+        let ang = ang0;
+        for (let s = 0; s < steps; s++) {
+          ang += (rnd() - 0.5) * 0.7;
+          x += Math.cos(ang) * 1.05;
+          y += Math.sin(ang) * 1.05;
+          const xi = Math.round(x);
+          const yi = Math.round(y);
+          const hot = s < steps * 0.4 ? 5 : s < steps * 0.75 ? 4 : 3;
+          heatSet(cls, w, xi, yi, hot);
+          if (s % 3 === 1) heatSet(cls, w, xi + 1, yi, 3);
+          if (depth > 0 && s > 3 && rnd() < 0.16) {
+            walk(x, y, ang + (rnd() < 0.5 ? -1 : 1) * (0.6 + rnd() * 0.5), Math.floor(steps * 0.45), depth - 1);
+          }
+        }
+      };
+      const n = 9;
+      for (let i = 0; i < n; i++) {
+        walk(15.5, 15.5, (i / n) * Math.PI * 2 + (rnd() - 0.5) * 0.5, 9 + Math.floor(rnd() * 6), 1);
+      }
+      // ember specks scattered across the burn
+      for (let s = 0; s < 14; s++) {
+        const a = rnd() * Math.PI * 2;
+        const r = 5 + rnd() * 9;
+        heatSet(cls, w, Math.round(15.5 + Math.cos(a) * r), Math.round(15.5 + Math.sin(a) * r), 3);
+      }
+      heatFlush(ctx, cls, w, h);
+    },
+    false,
+    'scar:crater'
+  );
+}
+
 /** 8x8 soft square pixel particle sprite. */
 export function getParticleTexture(): THREE.CanvasTexture {
   return makeTexture(

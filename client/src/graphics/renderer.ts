@@ -1,17 +1,21 @@
 import * as THREE from 'three';
-import { getArenaData } from '../../../shared/arena.js';
+import { getArenaData, raycastArenaSurface } from '../../../shared/arena.js';
 import {
   AttackKind,
   BASE_SPEED,
   CURSOR_COLORS,
   EYE_HEIGHT_SLIDE,
   EYE_HEIGHT_STAND,
+  FLAG_DEAD,
+  FLAG_WORLD_SLASH,
+  FLAG_WS_CHARGING,
   MAX_HARD_SPEED,
+  PickupKind,
+  getKillstreakTier,
 } from '../../../shared/constants.js';
-import type { AttackVfxPayload, GameSettings, RemotePlayerView } from '../types.js';
+import type { AttackVfxPayload, GameSettings, KillcamCameraPose, RemotePlayerView } from '../types.js';
 import { ArenaBuilder, FOG_COLOR } from './arenaBuilder.js';
-import { CursorViewModel, RemoteCursorAvatar, disposeCursorGeometries } from './cursorMesh.js';
-import { disposePixelTextures } from './pixelTextures.js';
+import { CursorViewModel, RemoteCursorAvatar, disposeCursorGeometries } from './cursorMesh.js';import { disposePixelTextures } from './pixelTextures.js';
 import { VfxSystem } from './vfx.js';
 
 export interface RendererLocalFrameInput {
@@ -34,9 +38,27 @@ export interface RendererLocalFrameInput {
   dead: boolean;
   rmbCharge: number; // 0..1
   colorIndex: number;
+  /** local killstreak: drives the blade flame aura + trail flames */
+  streak: number;
+  /** 5s killcam: when active the camera orbits behind the killer instead of the local (dead) player */
+  killcam: KillcamCameraPose | null;
+  /** holding the World Slash power-up: void-violet blade pulses + vortex flames (optional, default false) */
+  hasWorldSlash?: boolean;
+  /** 0..1 progress of the 5s World Slash charge: escalating anime power-up animation (optional, default 0) */
+  worldSlashCharge?: number;
+  /** equipped CursorStyleId; omit to keep the style chosen with setLocalStyle() */
+  cursorStyle?: number;
 }
 
 const DEG = Math.PI / 180;
+const TRAIL_SPEED = 24;
+const KILLCAM_DIST = 2.2;
+const KILLCAM_RIGHT = 0.45;
+const KILLCAM_UP = 0.85;
+const KILLCAM_EYE = 1.15;
+const KILLCAM_LOOK = 3.5;
+const IMPACT_FILTER_INVERT = 'grayscale(1) contrast(8) invert(1)';
+const IMPACT_FILTER_FLASH = 'grayscale(1) contrast(8) brightness(1.4)';
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -78,6 +100,29 @@ export class GameRenderer {
   private orbitAngle = 0.6;
   private deadE = 0;
 
+  // killcam state
+  private killcamActive = false;
+  private kcInit = false;
+  private readonly kcPos = new THREE.Vector3();
+  private readonly kcLook = new THREE.Vector3();
+  private readonly kcDesired = new THREE.Vector3();
+  private readonly kcTarget = new THREE.Vector3();
+  private readonly rayO = { x: 0, y: 0, z: 0 };
+  private readonly rayD = { x: 0, y: 0, z: 0 };
+
+  // flames
+  private localStreak = 0;
+  private localFlameAcc = 0;
+  private localVoidAcc = 0;
+
+  // anime black & white impact frames (World Slash)
+  private impactFrameTimer = 0;
+  private impactFrameTotal = 0.16;
+  private impactBeat = -1;
+
+  // last known pickup availability (for collect / respawn bursts)
+  private readonly pickupState: boolean[] = [];
+
   // scratch
   private readonly gameQuat = new THREE.Quaternion();
   private readonly menuQuat = new THREE.Quaternion();
@@ -93,7 +138,7 @@ export class GameRenderer {
     this.settings = settings;
     this.baseFov = settings.fov;
     this.fov = settings.fov;
-    this.localColorIndex = settings.cursorColorIndex;
+    this.localColorIndex = 0; // server-assigned at spawn: updated via setLocalColor() / frame.colorIndex
 
     const renderer = new THREE.WebGLRenderer({
       antialias: false,
@@ -121,7 +166,7 @@ export class GameRenderer {
 
     this.arena = new ArenaBuilder(this.scene);
     this.vfx = new VfxSystem(this.scene);
-    this.viewmodel = new CursorViewModel(CURSOR_COLORS[settings.cursorColorIndex % CURSOR_COLORS.length]);
+    this.viewmodel = new CursorViewModel(CURSOR_COLORS[0]);
     this.camera.add(this.viewmodel.root);
 
     // hit / damage vignette overlay
@@ -152,13 +197,17 @@ export class GameRenderer {
     this.settings = settings;
     this.baseFov = settings.fov;
     if (prev.pixelScale !== settings.pixelScale) this.resize();
-    if (prev.cursorColorIndex !== settings.cursorColorIndex) this.setLocalColor(settings.cursorColorIndex);
   }
 
   setLocalColor(colorIndex: number): void {
     this.localColorIndex = colorIndex;
     const n = CURSOR_COLORS.length;
     this.viewmodel.setColor(CURSOR_COLORS[((colorIndex % n) + n) % n]);
+  }
+
+  /** Equip the local cursor cosmetic (CursorStyleId 0..5). */
+  setLocalStyle(styleId: number): void {
+    this.viewmodel.setStyle(styleId);
   }
 
   private resize(): void {
@@ -192,7 +241,8 @@ export class GameRenderer {
   }
 
   spawnAttackVfx(vfx: AttackVfxPayload): void {
-    this.vfx.spawnAttack(vfx);
+    const streak = vfx.isLocal ? this.localStreak : (this.avatars.get(vfx.attackerId)?.streak ?? 0);
+    this.vfx.spawnAttack(vfx, streak);
     switch (vfx.kind) {
       case AttackKind.FlashSlam:
         this.shakeByDistance(vfx.ox, vfx.oy, vfx.oz, 34, vfx.isLocal ? 0.8 : 0.6);
@@ -209,9 +259,64 @@ export class GameRenderer {
       case AttackKind.Slash3:
         if (vfx.isLocal) this.triggerScreenShake(0.16);
         break;
+      case AttackKind.WorldSlash:
+        // the whole map is cleaved: black & white impact frames + heavy shake for everyone
+        this.triggerImpactFrames(0.18);
+        this.triggerScreenShake(vfx.isLocal ? 1.55 : 1.2);
+        break;
       default:
         break;
     }
+  }
+
+  /** Anime-style alternating black & white impact frames over the canvas (4 snappy beats). */
+  triggerImpactFrames(durationS = 0.16): void {
+    this.impactFrameTotal = Math.max(0.04, durationS);
+    this.impactFrameTimer = this.impactFrameTotal;
+    this.impactBeat = -1;
+  }
+
+  private updateImpactFrames(dt: number): void {
+    const style = this.renderer.domElement.style;
+    if (this.impactFrameTimer > 0) {
+      this.impactFrameTimer -= dt;
+      if (this.impactFrameTimer > 0) {
+        const p = 1 - this.impactFrameTimer / this.impactFrameTotal;
+        const beat = Math.min(3, Math.floor(p * 4));
+        if (beat !== this.impactBeat) {
+          this.impactBeat = beat;
+          style.filter = beat % 2 === 0 ? IMPACT_FILTER_INVERT : IMPACT_FILTER_FLASH;
+        }
+        return;
+      }
+    }
+    if (this.impactBeat !== -1) {
+      this.impactBeat = -1;
+      style.filter = '';
+    }
+  }
+
+  /** Pop of sparks when a Geometry-Dash air orb is triggered. */
+  spawnOrbBurstVfx(x: number, y: number, z: number, colorHex: number): void {
+    this.vfx.spawnOrbBurst(x, y, z, colorHex);
+  }
+
+  /** Pickup collected / respawned on the map (World Slash void orb or Shield crystal). */
+  updatePickup(id: number, active: boolean): void {
+    const def = getArenaData().pickups[id];
+    const was = this.pickupState[id] ?? true;
+    this.pickupState[id] = active;
+    this.arena.updatePickup(id, active);
+    if (def && was !== active) {
+      const ws = def.kind === PickupKind.WorldSlash;
+      this.vfx.spawnPickupBurst(def.x, def.y, def.z, ws ? 0xc026d3 : 0x00f5ff, ws);
+      this.shakeByDistance(def.x, def.y, def.z, 40, ws && !active ? 0.35 : 0.08);
+    }
+  }
+
+  syncAllPickups(states: readonly boolean[]): void {
+    for (let i = 0; i < states.length; i++) this.pickupState[i] = states[i];
+    this.arena.syncAllPickups(states);
   }
 
   spawnBlockBreakVfx(blockId: number, isCoreExplosion = false): void {
@@ -220,6 +325,34 @@ export class GameRenderer {
     this.vfx.spawnBlockBreak(d.x, d.y, d.z, d.hx, d.hy, d.hz, d.color, isCoreExplosion);
     if (isCoreExplosion) this.shakeByDistance(d.x, d.y, d.z, 36, 0.9);
     else this.shakeByDistance(d.x, d.y, d.z, 14, 0.12);
+  }
+
+  /** Non-lethal hit on a destructible: voxel chips + molten sparks (block's crack glow is driven by updateDestructible). */
+  spawnBlockDamageVfx(blockId: number, hpRatio: number): void {
+    const d = getArenaData().destructibles[blockId];
+    if (!d) return;
+    this.vfx.spawnBlockDamage(d.x, d.y, d.z, d.hx, d.hy, d.hz, d.color, hpRatio);
+    this.shakeByDistance(d.x, d.y, d.z, 10, 0.06);
+  }
+
+  /** Slash scar / scorch crater decal on a surface (kind = AttackKind; FlashSlam / FlashNova stamp craters). */
+  spawnSurfaceScarVfx(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    kind: number,
+    colorHex: number,
+    flameBoost = false,
+    plasma = false
+  ): void {
+    this.vfx.spawnSurfaceScar(x, y, z, nx, ny, nz, kind, colorHex, flameBoost, plasma);
+  }
+
+  spawnFlameBurst(x: number, y: number, z: number, count: number, plasma = false): void {
+    this.vfx.spawnFlameBurst(x, y, z, count, plasma);
   }
 
   spawnDashVfx(x: number, y: number, z: number, dx: number, dz: number, colorHex: number): void {
@@ -270,6 +403,7 @@ export class GameRenderer {
       if (frame.colorIndex !== this.localColorIndex) this.setLocalColor(frame.colorIndex);
     }
 
+    this.localStreak = frame.streak;
     this.updateCamera(frame, dt);
     const cam = this.camera.position;
 
@@ -285,6 +419,10 @@ export class GameRenderer {
       }
       a.stamp = this.frameStamp;
       a.update(v, dt, nowSec, cam.x, cam.y, cam.z);
+      if ((v.flags & FLAG_DEAD) === 0) {
+        this.emitRemoteTrail(a, v, dt, cam.x, cam.y, cam.z);
+        this.emitRemoteVoid(a, v, dt, nowSec, cam.x, cam.y, cam.z);
+      }
     }
     if (this.avatars.size !== remotePlayers.length) {
       this.removeList.length = 0;
@@ -303,15 +441,18 @@ export class GameRenderer {
     }
 
     // view-model
-    const showVm = this.menuBlend < 0.5;
+    const showVm = this.menuBlend < 0.5 && !this.killcamActive;
     if (showVm) {
       this.viewmodel.update(dt, nowSec, frame);
+      this.emitLocalTrail(frame, dt);
+      this.emitLocalVoid(frame, dt, nowSec);
     } else {
       this.viewmodel.root.visible = false;
     }
 
     this.arena.update(dt, nowSec, cam);
     this.vfx.update(dt);
+    this.updateImpactFrames(dt);
 
     // damage vignette overlay
     this.damageFlash = Math.max(0, this.damageFlash - dt * 2.6);
@@ -336,9 +477,132 @@ export class GameRenderer {
     }
   }
 
+  /** Rising 3D pixel flames behind streaking / high-speed remote players. */
+  private emitRemoteTrail(a: RemoteCursorAvatar, v: RemotePlayerView, dt: number, cx: number, cy: number, cz: number): void {
+    const speed = Math.hypot(v.vx, v.vy, v.vz);
+    let rate = 0;
+    const lvl = getKillstreakTier(v.streak).flameLevel;
+    if (v.streak >= 2) rate += 9 + lvl * 7;
+    if (speed > TRAIL_SPEED) rate += (speed - TRAIL_SPEED) * 1.4;
+    if (rate <= 0) {
+      a.flameAcc = 0;
+      return;
+    }
+    const dx = v.x - cx;
+    const dy = v.y - cy;
+    const dz = v.z - cz;
+    if (dx * dx + dy * dy + dz * dz > 90 * 90) return; // too far to read; spare the pool
+    a.flameAcc = Math.min(a.flameAcc + rate * dt, 4);
+    const sp = Math.max(1, Math.hypot(v.vx, v.vz));
+    const bx = -v.vx / sp;
+    const bz = -v.vz / sp;
+    const plasma = v.streak >= 7;
+    while (a.flameAcc >= 1) {
+      a.flameAcc -= 1;
+      this.vfx.spawnFlame(
+        v.x + bx * 0.45 + (Math.random() - 0.5) * 0.7,
+        v.y + 0.25 + Math.random() * 1.2,
+        v.z + bz * 0.45 + (Math.random() - 0.5) * 0.7,
+        -v.vx * 0.1 + (Math.random() - 0.5) * 1.2,
+        0.7 + Math.random() * 1.8,
+        -v.vz * 0.1 + (Math.random() - 0.5) * 1.2,
+        0.35 + Math.random() * 0.4,
+        0.18 + lvl * 0.03 + Math.random() * 0.1,
+        plasma
+      );
+    }
+  }
+
+  /** Perturbed purple vortex flames spiralling around a World Slash holder / charger. Returns the new accumulator. */
+  private emitVoidVortex(x: number, y: number, z: number, rate: number, dt: number, acc: number, nowSec: number, radius: number): number {
+    let a = Math.min(acc + rate * dt, 6);
+    while (a >= 1) {
+      a -= 1;
+      const ang = nowSec * 7 + Math.random() * Math.PI * 2;
+      const r = radius * (0.55 + Math.random() * 0.6);
+      const sp = 2.5 + Math.random() * 2.5;
+      this.vfx.spawnFlame(
+        x + Math.cos(ang) * r,
+        y + 0.1 + Math.random() * 1.9,
+        z + Math.sin(ang) * r,
+        -Math.sin(ang) * sp,
+        0.8 + Math.random() * 2.6,
+        Math.cos(ang) * sp,
+        0.45 + Math.random() * 0.4,
+        0.14 + Math.random() * 0.18,
+        true,
+        true
+      );
+    }
+    return a;
+  }
+
+  private emitRemoteVoid(a: RemoteCursorAvatar, v: RemotePlayerView, dt: number, nowSec: number, cx: number, cy: number, cz: number): void {
+    const charging = (v.flags & FLAG_WS_CHARGING) !== 0;
+    const holding = (v.flags & FLAG_WORLD_SLASH) !== 0;
+    if (!charging && !holding) {
+      a.voidAcc = 0;
+      return;
+    }
+    const dx = v.x - cx;
+    const dy = v.y - cy;
+    const dz = v.z - cz;
+    if (dx * dx + dy * dy + dz * dz > 100 * 100) return;
+    a.voidAcc = this.emitVoidVortex(v.x, v.y, v.z, charging ? 58 : 15, dt, a.voidAcc, nowSec, charging ? 1.5 : 1.1);
+  }
+
+  private emitLocalVoid(frame: RendererLocalFrameInput, dt: number, nowSec: number): void {
+    const charge = frame.worldSlashCharge ?? 0;
+    const holding = frame.hasWorldSlash === true || charge > 0;
+    if (!frame.inGame || frame.dead || !holding) {
+      this.localVoidAcc = 0;
+      return;
+    }
+    const rate = charge > 0 ? 24 + charge * 90 : 8;
+    this.localVoidAcc = this.emitVoidVortex(frame.x, frame.y, frame.z, rate, dt, this.localVoidAcc, nowSec, 1.5 + charge * 0.8);
+  }
+
+  /** Subtle trail flames behind the local player while dashing or on a killstreak. */
+  private emitLocalTrail(frame: RendererLocalFrameInput, dt: number): void {
+    if (!frame.inGame || frame.dead) {
+      this.localFlameAcc = 0;
+      return;
+    }
+    const lvl = getKillstreakTier(frame.streak).flameLevel;
+    let rate = 0;
+    if (frame.dashing) rate += 50;
+    if (frame.streak >= 2) rate += 4 + lvl * 3;
+    if (rate <= 0) {
+      this.localFlameAcc = 0;
+      return;
+    }
+    this.localFlameAcc = Math.min(this.localFlameAcc + rate * dt, 4);
+    const sp = Math.max(1, Math.hypot(frame.vx, frame.vz));
+    const bx = -frame.vx / sp;
+    const bz = -frame.vz / sp;
+    const plasma = frame.streak >= 7;
+    while (this.localFlameAcc >= 1) {
+      this.localFlameAcc -= 1;
+      this.vfx.spawnFlame(
+        frame.x + bx * 0.9 + (Math.random() - 0.5) * 0.5,
+        frame.y + 0.15 + Math.random() * 0.8,
+        frame.z + bz * 0.9 + (Math.random() - 0.5) * 0.5,
+        -frame.vx * 0.08 + (Math.random() - 0.5) * 0.8,
+        0.6 + Math.random() * 1.5,
+        -frame.vz * 0.08 + (Math.random() - 0.5) * 0.8,
+        0.3 + Math.random() * 0.3,
+        0.12 + lvl * 0.02 + Math.random() * 0.08,
+        plasma
+      );
+    }
+  }
+
   private updateCamera(frame: RendererLocalFrameInput, dt: number): void {
     const cam = this.camera;
     const k = (rate: number): number => 1 - Math.exp(-rate * dt);
+    const kc = frame.killcam !== null && frame.killcam !== undefined && frame.killcam.active && frame.inGame ? frame.killcam : null;
+    this.killcamActive = kc !== null;
+    if (kc === null) this.kcInit = false;
 
     this.menuBlend += ((frame.inGame ? 0 : 1) - this.menuBlend) * k(frame.inGame ? 6 : 2.5);
     if (frame.inGame && this.menuBlend < 0.002) this.menuBlend = 0;
@@ -358,7 +622,10 @@ export class GameRenderer {
     this.roll += (rollTarget - this.roll) * k(frame.wallrunSide !== 0 ? 9 : 7);
 
     const momentum = smooth01((speed - BASE_SPEED) / (MAX_HARD_SPEED - BASE_SPEED));
-    const fovTarget = this.baseFov + 24 * momentum + (frame.dashing ? 7 : 0) + (frame.slamming ? 5 : 0);
+    const fovTarget =
+      kc !== null
+        ? this.baseFov + 3
+        : this.baseFov + 24 * momentum + (frame.dashing ? 7 : 0) + (frame.slamming ? 5 : 0);
     const prevFov = this.fov;
     this.fov += (fovTarget - this.fov) * k(frame.dashing ? 18 : 5);
     if (Math.abs(this.fov - prevFov) > 0.01 || Math.abs(cam.fov - this.fov) > 0.05) {
@@ -376,7 +643,8 @@ export class GameRenderer {
     const jr = sh > 0 ? (Math.random() - 0.5) * 2 * sh * 0.025 : 0;
 
     // death: sink toward the ground and tip over
-    this.deadE += ((frame.dead && frame.inGame ? 1 : 0) - this.deadE) * k(4);
+    // (suppressed during the killcam: no red death tilt)
+    this.deadE += ((frame.dead && frame.inGame && kc === null ? 1 : 0) - this.deadE) * k(kc !== null ? 20 : 4);
 
     this.gamePos.set(
       frame.x + jx,
@@ -385,6 +653,11 @@ export class GameRenderer {
     );
     this.euler.set(frame.pitch + jr * 0.6, frame.yaw + jr, this.roll + this.deadE * 0.55 + jr, 'YXZ');
     this.gameQuat.setFromEuler(this.euler);
+
+    if (kc !== null) {
+      this.viewmodel.root.visible = false;
+      this.applyKillcam(kc, k, jx, jy, jz);
+    }
 
     if (this.menuBlend <= 0) {
       cam.position.copy(this.gamePos);
@@ -406,6 +679,62 @@ export class GameRenderer {
     cam.quaternion.slerpQuaternions(this.gameQuat, this.menuQuat, t);
   }
 
+  /**
+   * Over-the-shoulder killcam: sits 2.2m behind & above the killer (nudged right so their flaming cursor
+   * doesn't block the view), pulled closer by a wall raycast, damped toward the target and looking ahead of it.
+   * Overwrites gamePos / gameQuat.
+   */
+  private applyKillcam(kc: KillcamCameraPose, k: (rate: number) => number, jx: number, jy: number, jz: number): void {
+    const yaw = kc.targetYaw;
+    const pitch = kc.targetPitch;
+    const cp = Math.cos(pitch);
+    const fx = -Math.sin(yaw) * cp;
+    const fy = Math.sin(pitch);
+    const fz = -Math.cos(yaw) * cp;
+    // right vector for yaw (forward = (-sin, -cos))
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+
+    const kx = kc.targetX;
+    const ky = kc.targetY + KILLCAM_EYE;
+    const kz = kc.targetZ;
+
+    let dx = -fx * KILLCAM_DIST + rx * KILLCAM_RIGHT;
+    let dy = -fy * KILLCAM_DIST + KILLCAM_UP;
+    let dz = -fz * KILLCAM_DIST + rz * KILLCAM_RIGHT;
+    let dist = Math.hypot(dx, dy, dz);
+    if (dist < 1e-4) dist = 1e-4;
+    dx /= dist;
+    dy /= dist;
+    dz /= dist;
+
+    // never clip into walls: pull the camera in front of whatever is behind the killer
+    this.rayO.x = kx;
+    this.rayO.y = ky;
+    this.rayO.z = kz;
+    this.rayD.x = dx;
+    this.rayD.y = dy;
+    this.rayD.z = dz;
+    const hit = raycastArenaSurface(this.rayO, this.rayD, dist + 0.25, this.arena.brokenMask);
+    if (hit) dist = Math.max(0.55, Math.min(dist, hit.dist - 0.25));
+
+    this.kcDesired.set(kx + dx * dist, ky + dy * dist, kz + dz * dist);
+    this.kcTarget.set(kx + fx * KILLCAM_LOOK, ky + fy * KILLCAM_LOOK, kz + fz * KILLCAM_LOOK);
+
+    if (!this.kcInit) {
+      // fly in from where the local player died
+      this.kcInit = true;
+      this.kcPos.copy(this.gamePos);
+      this.kcLook.set(0, 0, -KILLCAM_LOOK).applyQuaternion(this.gameQuat).add(this.gamePos);
+    }
+    this.kcPos.lerp(this.kcDesired, k(9));
+    this.kcLook.lerp(this.kcTarget, k(11));
+
+    this.gamePos.set(this.kcPos.x + jx, this.kcPos.y + jy, this.kcPos.z + jz);
+    this.m4.lookAt(this.kcPos, this.kcLook, this.up);
+    this.gameQuat.setFromRotationMatrix(this.m4);
+  }
+
   // -------------------------------------------------------------------------
   // Teardown
   // -------------------------------------------------------------------------
@@ -424,6 +753,7 @@ export class GameRenderer {
     this.arena.dispose();
     disposeCursorGeometries();
     disposePixelTextures();
+    this.renderer.domElement.style.filter = '';
     this.renderer.dispose();
     const canvas = this.renderer.domElement;
     if (canvas.parentElement === this.container) this.container.removeChild(canvas);

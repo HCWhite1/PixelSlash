@@ -16,6 +16,8 @@ export const MSG_KILL = 0x16;
 export const MSG_BLOCK_UPDATE = 0x17;
 export const MSG_DESTRUCTIBLES_FULL = 0x18;
 export const MSG_PONG = 0x19;
+export const MSG_PICKUPS_FULL = 0x1a;
+export const MSG_PICKUP_UPDATE = 0x1b;
 
 export const SNAPSHOT_HEADER_BYTES = 7;
 export const SNAPSHOT_ENTRY_BYTES = 24;
@@ -97,6 +99,7 @@ export interface WelcomeMsg {
   serverTimeMs: number;
   tickHz: number;
   arenaBlockCount: number;
+  colorIndex: number;
 }
 
 export interface SnapshotActorWrite {
@@ -141,6 +144,7 @@ export interface RosterAddMsg {
   colorIndex: number;
   isBot: boolean;
   name: string;
+  cursorStyle?: number;
 }
 
 export interface AttackFxMsg {
@@ -183,6 +187,15 @@ export interface BlockUpdateMsg {
 
 export interface DestructiblesFullMsg {
   states: { hp: number; broken: boolean }[];
+}
+
+export interface PickupUpdateMsg {
+  pickupId: number;
+  active: boolean;
+}
+
+export interface PickupsFullMsg {
+  states: boolean[];
 }
 
 export function encodeJoin(name: string, colorIndex: number): Uint8Array {
@@ -311,24 +324,26 @@ export function encodeRespawn(): Uint8Array {
 }
 
 export function encodeWelcome(msg: WelcomeMsg): Uint8Array {
-  const buf = new Uint8Array(10);
+  const buf = new Uint8Array(11);
   const dv = new DataView(buf.buffer);
   buf[0] = MSG_WELCOME;
   dv.setUint16(1, msg.selfId & 0xffff, true);
   dv.setUint32(3, msg.serverTimeMs >>> 0, true);
   buf[7] = msg.tickHz & 0xff;
   dv.setUint16(8, msg.arenaBlockCount & 0xffff, true);
+  buf[10] = Math.max(0, Math.min(CURSOR_COLORS.length - 1, msg.colorIndex | 0));
   return buf;
 }
 
 export function decodeWelcome(buf: Uint8Array): WelcomeMsg | null {
-  if (buf.byteLength < 10 || buf[0] !== MSG_WELCOME) return null;
+  if (buf.byteLength < 11 || buf[0] !== MSG_WELCOME) return null;
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   return {
     selfId: dv.getUint16(1, true),
     serverTimeMs: dv.getUint32(3, true),
     tickHz: buf[7],
     arenaBlockCount: dv.getUint16(8, true),
+    colorIndex: Math.min(CURSOR_COLORS.length - 1, buf[10]),
   };
 }
 
@@ -407,7 +422,8 @@ export function encodeRosterAdd(msg: RosterAddMsg): Uint8Array {
   buf[0] = MSG_ROSTER_ADD;
   dv.setUint16(1, msg.id & 0xffff, true);
   buf[3] = msg.colorIndex & 0xff;
-  buf[4] = msg.isBot ? 1 : 0;
+  const styleBits = ((msg.cursorStyle ?? 0) & 0x1f) << 1;
+  buf[4] = styleBits | (msg.isBot ? 1 : 0);
   buf[5] = nameBytes.length;
   buf.set(nameBytes, 6);
   return buf;
@@ -418,11 +434,12 @@ export function decodeRosterAdd(buf: Uint8Array): RosterAddMsg | null {
   const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const id = dv.getUint16(1, true);
   const colorIndex = Math.min(CURSOR_COLORS.length - 1, buf[3]);
-  const isBot = buf[4] !== 0;
+  const isBot = (buf[4] & 1) !== 0;
+  const cursorStyle = (buf[4] >> 1) & 0x1f;
   const nameLen = buf[5];
   if (buf.byteLength < 6 + nameLen) return null;
   const name = textDecoder.decode(buf.subarray(6, 6 + nameLen));
-  return { id, colorIndex, isBot, name };
+  return { id, colorIndex, isBot, name, cursorStyle };
 }
 
 export function encodeRosterRemove(id: number): Uint8Array {
@@ -572,6 +589,47 @@ export function decodeDestructiblesFull(buf: Uint8Array): DestructiblesFullMsg |
       hp: buf[off++],
       broken: buf[off++] !== 0,
     };
-    }
+  }
+  return { states };
+}
+
+export function encodePickupUpdate(msg: PickupUpdateMsg): Uint8Array {
+  const buf = new Uint8Array(4);
+  const dv = new DataView(buf.buffer);
+  buf[0] = MSG_PICKUP_UPDATE;
+  dv.setUint16(1, msg.pickupId & 0xffff, true);
+  buf[3] = msg.active ? 1 : 0;
+  return buf;
+}
+
+export function decodePickupUpdate(buf: Uint8Array): PickupUpdateMsg | null {
+  if (buf.byteLength < 4 || buf[0] !== MSG_PICKUP_UPDATE) return null;
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  return {
+    pickupId: dv.getUint16(1, true),
+    active: buf[3] !== 0,
+  };
+}
+
+export function encodePickupsFull(states: readonly boolean[]): Uint8Array {
+  const buf = new Uint8Array(3 + states.length);
+  const dv = new DataView(buf.buffer);
+  buf[0] = MSG_PICKUPS_FULL;
+  dv.setUint16(1, states.length & 0xffff, true);
+  for (let i = 0; i < states.length; i++) {
+    buf[3 + i] = states[i] ? 1 : 0;
+  }
+  return buf;
+}
+
+export function decodePickupsFull(buf: Uint8Array): PickupsFullMsg | null {
+  if (buf.byteLength < 3 || buf[0] !== MSG_PICKUPS_FULL) return null;
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const count = dv.getUint16(1, true);
+  if (buf.byteLength < 3 + count) return null;
+  const states: boolean[] = new Array(count);
+  for (let i = 0; i < count; i++) {
+    states[i] = buf[3 + i] !== 0;
+  }
   return { states };
 }

@@ -347,4 +347,48 @@ describe('physics: arena interactions', () => {
     stepPlayerPhysics(s, input({ forward: 1 }), DT);
     expect(s.pos).toEqual({ x: 0, y: 5, z: 0 });
   });
+
+  it('scales walk speed, dash speed, and dash charges via killstreak multipliers', () => {
+    const s = grounded();
+    for (let i = 0; i < Math.round(0.6 / DT); i++) {
+      stepPlayerPhysics(s, input({ forward: 1 }), DT, undefined, 1.32, 5);
+    }
+    expect(horiz(s)).toBeGreaterThan(BASE_SPEED * 1.28);
+
+    // Recharges up to maxDashes = 5
+    for (let i = 0; i < Math.round((DASH_RECHARGE_S * 2 + 0.1) / DT); i++) {
+      stepPlayerPhysics(s, input(), DT, undefined, 1.32, 5);
+    }
+    expect(s.dashCharges).toBe(5);
+  });
+
+  it('triggers Geometry Dash air orbs (jump, dash, boost) and refunds a dash charge', () => {
+    const arena = getArenaData();
+    const jumpOrb = arena.airOrbs.find((o) => o.kind === 'jump')!;
+    const dashOrb = arena.airOrbs.find((o) => o.kind === 'dash')!;
+    const boostOrb = arena.airOrbs.find((o) => o.kind === 'boost')!;
+
+    // Jump orb triggers on jumpPressed while airborne
+    const s1 = createInitialMotionState(jumpOrb.x, jumpOrb.y - 0.9, jumpOrb.z, 0);
+    s1.dashCharges = 1;
+    const e1 = stepPlayerPhysics(s1, input({ jumpPressed: true }), DT);
+    expect(e1.airOrbTriggered).toBe('jump');
+    expect(s1.vel.y).toBeCloseTo(15.8, 2);
+    expect(s1.dashCharges).toBe(2);
+
+    // Dash orb rockets along 3D look direction
+    const s2 = createInitialMotionState(dashOrb.x, dashOrb.y - 0.9, dashOrb.z, 0);
+    s2.dashCharges = 0;
+    const e2 = stepPlayerPhysics(s2, input({ dashPressed: true, yaw: YAW_PLUS_X, pitch: 0.4 }), DT);
+    expect(e2.airOrbTriggered).toBe('dash');
+    expect(s2.vel.x).toBeGreaterThan(25);
+    expect(s2.vel.y).toBeGreaterThan(6);
+    expect(s2.dashCharges).toBe(1);
+
+    // Boost orb auto-triggers when flying near center
+    const s3 = createInitialMotionState(boostOrb.x, boostOrb.y - 0.9, boostOrb.z, 0);
+    const e3 = stepPlayerPhysics(s3, input(), DT);
+    expect(e3.airOrbTriggered).toBe('boost');
+    expect(s3.vel.y).toBeCloseTo(19.5, 2);
+  });
 });

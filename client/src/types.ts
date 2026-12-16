@@ -5,7 +5,17 @@ export interface GameSettings {
   sfxVolume: number;
   fov: number;
   muted: boolean;
-  cursorColorIndex: number;
+}
+
+export interface KillcamCameraPose {
+  active: boolean;
+  targetX: number;
+  targetY: number;
+  targetZ: number;
+  targetYaw: number;
+  targetPitch: number;
+  targetColorHex: number;
+  slowMo: boolean;
 }
 
 export interface RemotePlayerView {
@@ -25,6 +35,7 @@ export interface RemotePlayerView {
   kills: number;
   streak: number;
   isBot: boolean;
+  cursorStyle?: number;
 }
 
 export interface AttackVfxPayload {
@@ -87,6 +98,22 @@ export interface HudState {
   kills: number;
   deaths: number;
   streak: number;
+  killstreakTierName: string;
+  killstreakColor: string;
+  killstreakFlameLevel: number;
+  killstreakBonusText: string;
+  killstreakBanner: { label: string; sublabel: string; color: string; timestamp: number } | null;
+  killcam: {
+    active: boolean;
+    killerName: string;
+    killerColor: number;
+    killerStreak: number;
+    attackKind: number;
+    remainingS: number;
+    durationS: number;
+    isReplay: boolean;
+    slowMo: boolean;
+  } | null;
   pingMs: number;
   fps: number;
   playerCount: number;
@@ -97,4 +124,10 @@ export interface HudState {
   hitmarkerKill: boolean;
   wallrunSide: -1 | 0 | 1;
   sliding: boolean;
+  hasWorldSlash: boolean;
+  worldSlashCharge: number;
+  nearAirOrb: 'jump' | 'dash' | 'boost' | null;
+  points: number;
+  equippedStyle: number;
+  ownedStyles: number[];
 }

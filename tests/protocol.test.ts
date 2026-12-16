@@ -8,6 +8,8 @@ import {
   MSG_HIT,
   MSG_JOIN,
   MSG_KILL,
+  MSG_PICKUPS_FULL,
+  MSG_PICKUP_UPDATE,
   MSG_PING,
   MSG_PONG,
   MSG_RESPAWN,
@@ -27,6 +29,8 @@ import {
   decodeHit,
   decodeJoin,
   decodeKill,
+  decodePickupUpdate,
+  decodePickupsFull,
   decodePing,
   decodePong,
   decodeRosterAdd,
@@ -41,6 +45,8 @@ import {
   encodeHit,
   encodeJoin,
   encodeKill,
+  encodePickupUpdate,
+  encodePickupsFull,
   encodePing,
   encodePong,
   encodeRespawn,
@@ -200,19 +206,20 @@ describe('protocol: client -> server roundtrips', () => {
 
 describe('protocol: server -> client roundtrips', () => {
   it('WELCOME', () => {
-    const msg = { selfId: 65535, serverTimeMs: 3_000_000_000, tickHz: 20, arenaBlockCount: 129 };
+    const msg = { selfId: 65535, serverTimeMs: 3_000_000_000, tickHz: 20, arenaBlockCount: 157, colorIndex: 6 };
     const buf = encodeWelcome(msg);
     expect(buf[0]).toBe(MSG_WELCOME);
+    expect(buf.byteLength).toBe(11);
     expect(decodeWelcome(buf)).toEqual(msg);
   });
 
   it('ROSTER_ADD / ROSTER_REMOVE', () => {
-    const add = { id: 777, colorIndex: 5, isBot: true, name: 'HOLO-BLADE' };
+    const add = { id: 777, colorIndex: 5, isBot: true, name: 'HOLO-BLADE', cursorStyle: 4 };
     const buf = encodeRosterAdd(add);
     expect(buf[0]).toBe(MSG_ROSTER_ADD);
     expect(decodeRosterAdd(buf)).toEqual(add);
     const human = decodeRosterAdd(encodeRosterAdd({ id: 1, colorIndex: 0, isBot: false, name: 'Ünïcødé' }));
-    expect(human).toEqual({ id: 1, colorIndex: 0, isBot: false, name: 'Ünïcødé' });
+    expect(human).toEqual({ id: 1, colorIndex: 0, isBot: false, name: 'Ünïcødé', cursorStyle: 0 });
     const rm = encodeRosterRemove(777);
     expect(rm[0]).toBe(MSG_ROSTER_REMOVE);
     expect(decodeRosterRemove(rm)).toBe(777);
@@ -277,6 +284,17 @@ describe('protocol: server -> client roundtrips', () => {
     expect(buf.byteLength).toBe(3 + 129 * 2);
     expect(decodeDestructiblesFull(buf)).toEqual({ states });
     expect(decodeDestructiblesFull(encodeDestructiblesFull([]))).toEqual({ states: [] });
+  });
+
+  it('PICKUPS_FULL / PICKUP_UPDATE', () => {
+    const states = [true, false, true, false, true];
+    const full = encodePickupsFull(states);
+    expect(full[0]).toBe(MSG_PICKUPS_FULL);
+    expect(decodePickupsFull(full)).toEqual({ states });
+
+    const upd = encodePickupUpdate({ pickupId: 3, active: false });
+    expect(upd[0]).toBe(MSG_PICKUP_UPDATE);
+    expect(decodePickupUpdate(upd)).toEqual({ pickupId: 3, active: false });
   });
 });
 
@@ -409,6 +427,8 @@ describe('protocol: robustness', () => {
     ['kill', decodeKill],
     ['blockUpdate', decodeBlockUpdate],
     ['destructiblesFull', decodeDestructiblesFull],
+    ['pickupUpdate', decodePickupUpdate],
+    ['pickupsFull', decodePickupsFull],
   ];
 
   const valid: [string, Uint8Array][] = [
@@ -420,7 +440,7 @@ describe('protocol: robustness', () => {
     ],
     ['ping', encodePing(5)],
     ['pong', encodePong(5, 6)],
-    ['welcome', encodeWelcome({ selfId: 1, serverTimeMs: 2, tickHz: 20, arenaBlockCount: 3 })],
+    ['welcome', encodeWelcome({ selfId: 1, serverTimeMs: 2, tickHz: 20, arenaBlockCount: 3, colorIndex: 5 })],
     [
       'snapshot',
       (() => {
@@ -443,6 +463,8 @@ describe('protocol: robustness', () => {
     ['kill', encodeKill({ killerId: 1, victimId: 2, attackKind: 0, killerStreak: 1 })],
     ['blockUpdate', encodeBlockUpdate({ blockId: 1, hp: 1, broken: false, regenPct: 1 })],
     ['destructiblesFull', encodeDestructiblesFull([{ hp: 1, broken: false }, { hp: 0, broken: true }])],
+    ['pickupUpdate', encodePickupUpdate({ pickupId: 2, active: true })],
+    ['pickupsFull', encodePickupsFull([true, false, true])],
   ];
 
   it('every decoder returns null for an empty buffer and for the wrong message type', () => {
@@ -530,7 +552,7 @@ describe('protocol: robustness', () => {
       name: 'CYBER_AZERTY',
     });
 
-    const roster = encodeRosterAdd({ id: 42, colorIndex: 5, isBot: true, name: 'HOLO-BLADE' });
+    const roster = encodeRosterAdd({ id: 42, colorIndex: 5, isBot: true, name: 'HOLO-BLADE', cursorStyle: 3 });
     const rosterBacking = new Uint8Array(roster.byteLength + 17);
     rosterBacking.set(roster, 17);
     expect(decodeRosterAdd(rosterBacking.subarray(17, 17 + roster.byteLength))).toEqual({
@@ -538,6 +560,7 @@ describe('protocol: robustness', () => {
       colorIndex: 5,
       isBot: true,
       name: 'HOLO-BLADE',
+      cursorStyle: 3,
     });
   });
 });

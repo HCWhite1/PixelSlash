@@ -91,10 +91,21 @@ export const ATTACK_SPECS: Record<AttackKind, AttackSpec> = {
     knockbackUp: 9.5,
     blockDamage: 65,
   },
+  [AttackKind.WorldSlash]: {
+    kind: AttackKind.WorldSlash,
+    cooldownMs: 1000,
+    baseDamage: 999,
+    range: 160,
+    coneDot: 0.95,
+    radius: 5.2,
+    knockbackHoriz: 32,
+    knockbackUp: 16,
+    blockDamage: 255,
+  },
 };
 
 export function getAttackSpec(kind: number): AttackSpec {
-  if (kind >= 0 && kind <= AttackKind.FlashNova) {
+  if (kind >= 0 && kind <= AttackKind.WorldSlash) {
     return ATTACK_SPECS[kind as AttackKind];
   }
   return ATTACK_SPECS[AttackKind.Slash1];
@@ -213,6 +224,18 @@ function pointToBoxDistSq(
   return dx * dx + dy * dy + dz * dz;
 }
 
+export function evaluateWorldSlashCorridor(
+  origin: Vec3Like,
+  dir: Vec3Like,
+  length = 160,
+  radius = 5.2,
+  targetPos: Vec3Like,
+  targetRadius = PLAYER_RADIUS,
+  targetHeight = PLAYER_HEIGHT
+): boolean {
+  return evaluateFlashWaveCapsule(origin, dir, length, radius, targetPos, targetRadius, targetHeight);
+}
+
 export function evaluateDestructibleHits(
   kind: AttackKind,
   origin: Vec3Like,
@@ -235,6 +258,21 @@ export function evaluateDestructibleHits(
       const r = spec.radius * (kind === AttackKind.FlashSlam ? 1 + clampedCharge * 0.4 : 1);
       const distSq = pointToBoxDistSq(origin.x, origin.y, origin.z, d.x, d.y, d.z, d.hx, d.hy, d.hz);
       if (distSq <= r * r) hits.push(d.id);
+    } else if (kind === AttackKind.WorldSlash) {
+      const boxRadius = Math.max(d.hx, d.hy, d.hz);
+      if (
+        evaluateWorldSlashCorridor(
+          origin,
+          dir,
+          spec.range,
+          spec.radius,
+          { x: d.x, y: d.y - d.hy, z: d.z },
+          boxRadius,
+          d.hy * 2
+        )
+      ) {
+        hits.push(d.id);
+      }
     } else if (kind === AttackKind.FlashWave) {
       const len = spec.range * (0.7 + clampedCharge * 0.45);
       const rad = spec.radius * (0.9 + clampedCharge * 0.85);

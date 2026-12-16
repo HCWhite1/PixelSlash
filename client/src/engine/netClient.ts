@@ -5,6 +5,8 @@ import {
   MSG_DESTRUCTIBLES_FULL,
   MSG_HIT,
   MSG_KILL,
+  MSG_PICKUPS_FULL,
+  MSG_PICKUP_UPDATE,
   MSG_PONG,
   MSG_ROSTER_ADD,
   MSG_ROSTER_REMOVE,
@@ -15,6 +17,8 @@ import {
   decodeDestructiblesFull,
   decodeHit,
   decodeKill,
+  decodePickupUpdate,
+  decodePickupsFull,
   decodePong,
   decodeRosterAdd,
   decodeRosterRemove,
@@ -33,6 +37,8 @@ import {
   type DestructiblesFullMsg,
   type HitMsg,
   type KillMsg,
+  type PickupUpdateMsg,
+  type PickupsFullMsg,
   type SnapshotActorRead,
   type WelcomeMsg,
 } from '../../../shared/protocol.js';
@@ -45,12 +51,15 @@ export interface RosterEntry {
   name: string;
   colorIndex: number;
   isBot: boolean;
+  cursorStyle: number;
 }
 
 export interface NetClientCallbacks {
   onWelcome?: (msg: WelcomeMsg) => void;
   onDestructiblesFull?: (msg: DestructiblesFullMsg) => void;
   onBlockUpdate?: (msg: BlockUpdateMsg) => void;
+  onPickupsFull?: (msg: PickupsFullMsg) => void;
+  onPickupUpdate?: (msg: PickupUpdateMsg) => void;
   onAttackFx?: (msg: AttackFxMsg) => void;
   onHit?: (msg: HitMsg) => void;
   onKill?: (msg: KillMsg) => void;
@@ -93,7 +102,8 @@ export class NetClient {
   private disposed = false;
 
   private playerName = 'PIXEL';
-  private colorIndex = 0;
+  private localCursorStyle = 0;
+  private assignedColorIndex = 0;
 
   private selfId = 0;
   private pingMs = 0;
@@ -108,6 +118,7 @@ export class NetClient {
   private readonly sampleBuffers = new Map<number, ActorSample[]>();
   private readonly latestActors = new Map<number, SnapshotActorRead>();
   private readonly remoteViewsScratch: RemotePlayerView[] = [];
+  private pickupStates: boolean[] = [];
 
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
@@ -117,27 +128,40 @@ export class NetClient {
     this.callbacks = callbacks;
   }
 
-  public connect(name: string, colorIndex: number): void {
+  public connect(name: string, cursorStyle = 0): void {
     this.playerName = name;
-    this.colorIndex = colorIndex;
+    this.localCursorStyle = Math.max(0, cursorStyle | 0);
     this.disposed = false;
     this.openSocket();
   }
 
-  public updateProfile(name: string, colorIndex: number): void {
+  public updateProfile(name: string, cursorStyle = this.localCursorStyle): void {
     this.playerName = name;
-    this.colorIndex = colorIndex;
+    this.localCursorStyle = Math.max(0, cursorStyle | 0);
     if (this.selfId > 0) {
       this.roster.set(this.selfId, {
         id: this.selfId,
         name: this.playerName,
-        colorIndex: this.colorIndex,
+        colorIndex: this.assignedColorIndex,
         isBot: false,
+        cursorStyle: this.localCursorStyle,
       });
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(encodeJoin(this.playerName, this.colorIndex));
+      this.ws.send(encodeJoin(this.playerName, this.localCursorStyle));
     }
+  }
+
+  public getPickupStates(): readonly boolean[] {
+    return this.pickupStates;
+  }
+
+  public getAssignedColorIndex(): number {
+    return this.assignedColorIndex;
+  }
+
+  public getActorStreak(id: number): number {
+    return this.latestActors.get(id)?.streak ?? 0;
   }
 
   public getSelfId(): number {
@@ -309,6 +333,7 @@ export class NetClient {
         kills,
         streak,
         isBot: meta ? meta.isBot : false,
+        cursorStyle: meta ? meta.cursorStyle : 0,
       });
     }
 
@@ -426,7 +451,8 @@ export class NetClient {
       this.latestActors.clear();
 
       this.setStatus('connected');
-      socket.send(encodeJoin(this.playerName, this.colorIndex));
+      this.pickupStates = [];
+      socket.send(encodeJoin(this.playerName, this.localCursorStyle));
       this.sendPing();
       this.pingTimer = window.setInterval(() => this.sendPing(), PING_INTERVAL_MS);
     };
@@ -508,11 +534,13 @@ export class NetClient {
         const msg = decodeWelcome(buf);
         if (!msg) return;
         this.selfId = msg.selfId;
+        this.assignedColorIndex = msg.colorIndex;
         this.roster.set(msg.selfId, {
           id: msg.selfId,
           name: this.playerName,
-          colorIndex: this.colorIndex,
+          colorIndex: msg.colorIndex,
           isBot: false,
+          cursorStyle: this.localCursorStyle,
         });
         this.updateClockOffset(msg.serverTimeMs, nowMs);
         this.callbacks.onWelcome?.(msg);
@@ -574,11 +602,15 @@ export class NetClient {
       case MSG_ROSTER_ADD: {
         const msg = decodeRosterAdd(buf);
         if (!msg) return;
+        if (msg.id === this.selfId) {
+          this.assignedColorIndex = msg.colorIndex;
+        }
         this.roster.set(msg.id, {
           id: msg.id,
           name: msg.name,
           colorIndex: msg.colorIndex,
           isBot: msg.isBot,
+          cursorStyle: msg.cursorStyle ?? 0,
         });
         break;
       }
@@ -618,6 +650,23 @@ export class NetClient {
         const msg = decodeDestructiblesFull(buf);
         if (!msg) return;
         this.callbacks.onDestructiblesFull?.(msg);
+        break;
+      }
+      case MSG_PICKUPS_FULL: {
+        const msg = decodePickupsFull(buf);
+        if (!msg) return;
+        this.pickupStates = msg.states.slice();
+        this.callbacks.onPickupsFull?.(msg);
+        break;
+      }
+      case MSG_PICKUP_UPDATE: {
+        const msg = decodePickupUpdate(buf);
+        if (!msg) return;
+        while (this.pickupStates.length <= msg.pickupId) {
+          this.pickupStates.push(true);
+        }
+        this.pickupStates[msg.pickupId] = msg.active;
+        this.callbacks.onPickupUpdate?.(msg);
         break;
       }
       case MSG_PONG: {

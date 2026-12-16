@@ -1,10 +1,25 @@
+import type { AirOrbKind } from '../../../shared/arena.js';
+import { AttackKind, PickupKind } from '../../../shared/constants.js';
 import type { GameSettings } from '../types.js';
+
+interface WorldSlashChargeNodes {
+  oscSaw: OscillatorNode;
+  oscSquare: OscillatorNode;
+  oscSub: OscillatorNode;
+  lfo: OscillatorNode;
+  lfoGain: GainNode;
+  toneFilter: BiquadFilterNode;
+  noiseSrc: AudioBufferSourceNode | null;
+  noiseFilter: BiquadFilterNode | null;
+  masterGain: GainNode;
+}
 
 export class AudioManager {
   private settings: GameSettings;
   private ctx: AudioContext | null = null;
   private sfxMaster: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private wsChargeNodes: WorldSlashChargeNodes | null = null;
   private bgm: HTMLAudioElement;
   private bgmStarted = false;
 
@@ -33,6 +48,7 @@ export class AudioManager {
   }
 
   public dispose(): void {
+    this.stopWorldSlashCharge();
     this.bgm.pause();
     this.bgm.src = '';
     if (this.ctx) {
@@ -216,6 +232,74 @@ export class AudioManager {
     }
   }
 
+  public playBlockHit(): void {
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    // Crisp voxel chip/crack impact on partial block damage
+    this.playTone('square', 460, 220, 0.055, 0.13, 0);
+    this.playTone('triangle', 840, 480, 0.045, 0.09, 0.012);
+    this.playNoiseBurst(0.065, 2200, 720, 0.12, 'bandpass', 2.0);
+  }
+
+  public playSurfaceImpact(kind: number): void {
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    if (kind === AttackKind.FlashWave) {
+      // Sizzling plasma scorch on wall/floor
+      this.playTone('sawtooth', 760, 240, 0.09, 0.1, 0);
+      this.playNoiseBurst(0.11, 3400, 900, 0.13, 'bandpass', 2.4);
+    } else if (kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova) {
+      // Heavy metallic/concrete crunch
+      this.playTone('sine', 110, 42, 0.12, 0.15, 0);
+      this.playNoiseBurst(0.12, 1300, 260, 0.14, 'lowpass', 1.2);
+    } else {
+      // Sharp blade-on-metal spark clang
+      this.playTone('triangle', 1280, 540, 0.055, 0.11, 0);
+      this.playTone('square', 1860, 920, 0.04, 0.07, 0.008);
+      this.playNoiseBurst(0.065, 3600, 1200, 0.11, 'highpass', 1.6);
+    }
+  }
+
+  public playKillstreakFanfare(flameLevel: number): void {
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    const lvl = Math.max(1, Math.min(4, Math.round(flameLevel)));
+
+    // Flame ignition whoosh
+    this.playNoiseBurst(0.24 + lvl * 0.06, 650 + lvl * 280, 2600 + lvl * 450, 0.14 + lvl * 0.03, 'bandpass', 1.3);
+
+    if (lvl === 1) {
+      // IGNITED: bright 3-note synth surge
+      this.playTone('square', 523.25, 523.25, 0.075, 0.11, 0.0);
+      this.playTone('square', 659.25, 659.25, 0.075, 0.12, 0.06);
+      this.playTone('triangle', 783.99, 1046.5, 0.2, 0.16, 0.12);
+    } else if (lvl === 2) {
+      // BLAZING: punchy 4-note fire arpeggio + sub hit
+      this.playTone('sine', 160, 58, 0.22, 0.22, 0.0);
+      this.playTone('square', 587.33, 587.33, 0.07, 0.12, 0.0);
+      this.playTone('square', 739.99, 739.99, 0.07, 0.12, 0.055);
+      this.playTone('square', 880.0, 880.0, 0.08, 0.13, 0.11);
+      this.playTone('sawtooth', 1174.66, 1174.66, 0.22, 0.15, 0.165);
+    } else if (lvl === 3) {
+      // INFERNO: fiery power chord climb
+      this.playTone('sine', 190, 48, 0.3, 0.26, 0.0);
+      this.playTone('sawtooth', 659.25, 659.25, 0.07, 0.13, 0.0);
+      this.playTone('sawtooth', 783.99, 783.99, 0.07, 0.13, 0.055);
+      this.playTone('sawtooth', 987.77, 987.77, 0.08, 0.14, 0.11);
+      this.playTone('square', 1318.51, 1318.51, 0.11, 0.14, 0.165);
+      this.playTone('triangle', 1567.98, 1318.51, 0.26, 0.18, 0.23);
+    } else {
+      // PLASMA OVERDRIVE: electric hyper-cyber octave fanfare!
+      this.playTone('sine', 220, 42, 0.38, 0.3, 0.0);
+      this.playTone('sawtooth', 523.25, 1046.5, 0.12, 0.14, 0.0);
+      this.playTone('square', 783.99, 783.99, 0.07, 0.13, 0.06);
+      this.playTone('square', 1046.5, 1046.5, 0.07, 0.14, 0.12);
+      this.playTone('square', 1318.51, 1318.51, 0.08, 0.14, 0.18);
+      this.playTone('sawtooth', 1567.98, 2093.0, 0.32, 0.18, 0.24);
+      this.playTone('triangle', 2093.0, 1567.98, 0.3, 0.15, 0.3);
+    }
+  }
+
   public playKillFanfare(): void {
     const ctx = this.readySfx();
     if (!ctx) return;
@@ -231,6 +315,221 @@ export class AudioManager {
     if (!ctx) return;
     this.playTone('sine', 260, 780, 0.22, 0.15, 0);
     this.playTone('triangle', 520, 1040, 0.22, 0.12, 0.06);
+  }
+
+  public startWorldSlashCharge(): void {
+    if (this.wsChargeNodes) return;
+    const ctx = this.readySfx();
+    if (!ctx || !this.sfxMaster) return;
+
+    const now = ctx.currentTime;
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(0.0008, now);
+    masterGain.gain.linearRampToValueAtTime(0.06, now + 0.08);
+    masterGain.connect(this.sfxMaster);
+
+    const toneFilter = ctx.createBiquadFilter();
+    toneFilter.type = 'lowpass';
+    toneFilter.frequency.setValueAtTime(420, now);
+    toneFilter.Q.setValueAtTime(4.5, now);
+    toneFilter.connect(masterGain);
+
+    const oscSaw = ctx.createOscillator();
+    const sawGain = ctx.createGain();
+    oscSaw.type = 'sawtooth';
+    oscSaw.frequency.setValueAtTime(110, now);
+    sawGain.gain.setValueAtTime(0.36, now);
+    oscSaw.connect(sawGain);
+    sawGain.connect(toneFilter);
+
+    const oscSquare = ctx.createOscillator();
+    const sqGain = ctx.createGain();
+    oscSquare.type = 'square';
+    oscSquare.frequency.setValueAtTime(165, now);
+    oscSquare.detune.setValueAtTime(7, now);
+    sqGain.gain.setValueAtTime(0.22, now);
+    oscSquare.connect(sqGain);
+    sqGain.connect(toneFilter);
+
+    const oscSub = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    oscSub.type = 'sine';
+    oscSub.frequency.setValueAtTime(46, now);
+    subGain.gain.setValueAtTime(0.45, now);
+    oscSub.connect(subGain);
+    subGain.connect(masterGain);
+
+    // Shimmering LFO modulating dual oscillators
+    const lfo = ctx.createOscillator();
+    const lfoGain = ctx.createGain();
+    lfo.type = 'sine';
+    lfo.frequency.setValueAtTime(5, now);
+    lfoGain.gain.setValueAtTime(6, now);
+    lfo.connect(lfoGain);
+    lfoGain.connect(oscSaw.frequency);
+    lfoGain.connect(oscSquare.frequency);
+
+    let noiseSrc: AudioBufferSourceNode | null = null;
+    let noiseFilter: BiquadFilterNode | null = null;
+    if (this.noiseBuffer) {
+      noiseSrc = ctx.createBufferSource();
+      noiseSrc.buffer = this.noiseBuffer;
+      noiseSrc.loop = true;
+
+      noiseFilter = ctx.createBiquadFilter();
+      noiseFilter.type = 'bandpass';
+      noiseFilter.frequency.setValueAtTime(520, now);
+      noiseFilter.Q.setValueAtTime(3.2, now);
+
+      const noiseGain = ctx.createGain();
+      noiseGain.gain.setValueAtTime(0.24, now);
+
+      noiseSrc.connect(noiseFilter);
+      noiseFilter.connect(noiseGain);
+      noiseGain.connect(masterGain);
+      noiseSrc.start(now);
+    }
+
+    oscSaw.start(now);
+    oscSquare.start(now);
+    oscSub.start(now);
+    lfo.start(now);
+
+    this.wsChargeNodes = {
+      oscSaw,
+      oscSquare,
+      oscSub,
+      lfo,
+      lfoGain,
+      toneFilter,
+      noiseSrc,
+      noiseFilter,
+      masterGain,
+    };
+  }
+
+  public updateWorldSlashCharge(progress: number): void {
+    const p = Math.max(0, Math.min(1, progress));
+    if (!this.wsChargeNodes) {
+      if (p > 0.005) {
+        this.startWorldSlashCharge();
+      }
+      if (!this.wsChargeNodes) return;
+    }
+    if (!this.ctx) return;
+
+    const now = this.ctx.currentTime;
+    const e = p * p;
+    const nodes = this.wsChargeNodes;
+
+    // Escalate laser harmonic pitch, filter cutoff, shimmer speed & rumble over 5 seconds
+    const sawFreq = 110 * Math.pow(8.5, p);
+    const sqFreq = 165 * Math.pow(8.5, p);
+    const subFreq = 46 + p * 46;
+    const cutoff = 420 + e * 5800;
+    const lfoFreq = 5 + p * 27;
+    const lfoDepth = 6 + e * 52;
+    const readyBoost = p >= 0.99 ? 0.05 : 0;
+    const targetGain = 0.06 + p * 0.24 + readyBoost;
+
+    nodes.oscSaw.frequency.setTargetAtTime(sawFreq, now, 0.035);
+    nodes.oscSquare.frequency.setTargetAtTime(sqFreq, now, 0.035);
+    nodes.oscSub.frequency.setTargetAtTime(subFreq, now, 0.04);
+    nodes.toneFilter.frequency.setTargetAtTime(cutoff, now, 0.04);
+    nodes.toneFilter.Q.setTargetAtTime(4.5 + p * 5.2, now, 0.04);
+    nodes.lfo.frequency.setTargetAtTime(lfoFreq, now, 0.04);
+    nodes.lfoGain.gain.setTargetAtTime(lfoDepth, now, 0.04);
+    if (nodes.noiseFilter) {
+      nodes.noiseFilter.frequency.setTargetAtTime(520 + e * 4400, now, 0.04);
+    }
+    nodes.masterGain.gain.setTargetAtTime(targetGain, now, 0.04);
+  }
+
+  public stopWorldSlashCharge(): void {
+    const nodes = this.wsChargeNodes;
+    if (!nodes) return;
+    this.wsChargeNodes = null;
+
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    try {
+      nodes.masterGain.gain.cancelScheduledValues(now);
+      nodes.masterGain.gain.setValueAtTime(Math.max(0.001, nodes.masterGain.gain.value), now);
+      nodes.masterGain.gain.exponentialRampToValueAtTime(0.0005, now + 0.055);
+      const stopAt = now + 0.075;
+      nodes.oscSaw.stop(stopAt);
+      nodes.oscSquare.stop(stopAt);
+      nodes.oscSub.stop(stopAt);
+      nodes.lfo.stop(stopAt);
+      if (nodes.noiseSrc) {
+        nodes.noiseSrc.stop(stopAt);
+      }
+      window.setTimeout(() => {
+        try {
+          nodes.masterGain.disconnect();
+        } catch {
+          // Ignore disconnect errors
+        }
+      }, 120);
+    } catch {
+      // Ignore WebAudio stop errors
+    }
+  }
+
+  public playWorldSlashRelease(): void {
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    // Thunderous sub-bass drop
+    this.playTone('sine', 180, 24, 0.78, 0.5, 0);
+    this.playTone('triangle', 120, 32, 0.62, 0.28, 0.02);
+    // Anime reality-cut resonant slice
+    this.playTone('sawtooth', 2600, 140, 0.36, 0.24, 0);
+    this.playTone('square', 1750, 92, 0.32, 0.16, 0.015);
+    // High dimension-tear crystalline shimmer
+    this.playTone('triangle', 3100, 4800, 0.42, 0.14, 0.04);
+    this.playTone('sine', 2400, 980, 0.56, 0.14, 0.07);
+    // Massive broadband slash burst
+    this.playNoiseBurst(0.55, 5200, 160, 0.4, 'bandpass', 1.5);
+    this.playNoiseBurst(0.28, 6400, 1800, 0.22, 'highpass', 1.2);
+  }
+
+  public playPickup(kind: PickupKind): void {
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    if (kind === PickupKind.WorldSlash) {
+      // Epic cosmic power-up chord
+      this.playTone('sine', 130, 52, 0.34, 0.3, 0);
+      this.playTone('sawtooth', 440, 440, 0.08, 0.13, 0);
+      this.playTone('sawtooth', 659.25, 659.25, 0.08, 0.14, 0.06);
+      this.playTone('square', 880, 880, 0.1, 0.14, 0.12);
+      this.playTone('triangle', 1318.51, 1760, 0.3, 0.18, 0.18);
+      this.playNoiseBurst(0.26, 1200, 4200, 0.18, 'bandpass', 1.6);
+    } else {
+      // Crisp cyan energy shield charge
+      this.playTone('triangle', 523.25, 523.25, 0.075, 0.15, 0);
+      this.playTone('triangle', 659.25, 659.25, 0.075, 0.15, 0.05);
+      this.playTone('sine', 783.99, 1046.5, 0.22, 0.18, 0.1);
+      this.playNoiseBurst(0.18, 2200, 4600, 0.12, 'highpass', 1.4);
+    }
+  }
+
+  public playAirOrb(kind: AirOrbKind): void {
+    const ctx = this.readySfx();
+    if (!ctx) return;
+    if (kind === 'jump') {
+      this.playTone('triangle', 520, 1080, 0.12, 0.19, 0);
+      this.playTone('square', 780, 1380, 0.09, 0.11, 0.02);
+    } else if (kind === 'dash') {
+      this.playTone('sawtooth', 640, 1680, 0.15, 0.18, 0);
+      this.playTone('triangle', 980, 1960, 0.13, 0.13, 0.02);
+      this.playNoiseBurst(0.16, 2600, 1100, 0.2, 'highpass', 1.3);
+    } else {
+      // Sky boost orb
+      this.playTone('sine', 180, 72, 0.18, 0.24, 0);
+      this.playTone('square', 440, 880, 0.1, 0.14, 0);
+      this.playTone('sawtooth', 880, 1760, 0.2, 0.16, 0.05);
+      this.playNoiseBurst(0.2, 1400, 3800, 0.18, 'bandpass', 1.4);
+    }
   }
 
   private ensureContext(): void {
