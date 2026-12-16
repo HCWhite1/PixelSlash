@@ -44,6 +44,7 @@ const FISSURE_HOT: readonly (readonly [number, number, number])[] = [
   [2.0, 0.2, 0.42], // katana crimson-rose
 ];
 const FISSURE_HOT_VOID: readonly [number, number, number] = [1.3, 0.3, 1.9];
+const FISSURE_HOT_CYAN: readonly [number, number, number] = [0.2, 1.7, 2.0];
 
 // ---- flame colour ramps (fresh -> dying) -------------------------------------------------------
 const FLAME_NORMAL = [1.0, 0.957, 0.659, 1.0, 0.482, 0.11, 1.0, 0.133, 0.267]; // #fff4a8 -> #ff7b1c -> #ff2244
@@ -351,6 +352,9 @@ export class VfxSystem {
   private fsActive = 0;
   private fsMatDirty = false;
   private fsColDirty = false;
+
+  private readonly fisBase = new THREE.Quaternion();
+  private readonly fisN = new THREE.Vector3();
 
   // scratch for orientation frames
   private readonly fr = new Float32Array(6);
@@ -826,9 +830,781 @@ export class VfxSystem {
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 3D pixel lightning / laser beams / iaijutsu cut-lines / matrix rails (pooled boxes)
+  // -------------------------------------------------------------------------
+
+  private setBoltRgb(hex1: number, hex2: number, boost1 = 1, boost2 = 1.35): void {
+    this.col.setHex(hex1);
+    this.bcA[0] = this.col.r * boost1;
+    this.bcA[1] = this.col.g * boost1;
+    this.bcA[2] = this.col.b * boost1;
+    this.col.setHex(hex2);
+    this.bcA[3] = this.col.r * boost2;
+    this.bcA[4] = this.col.g * boost2;
+    this.bcA[5] = this.col.b * boost2;
+  }
+
+  private addBolt(
+    cx: number,
+    cy: number,
+    cz: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    len: number,
+    th: number,
+    kind: number,
+    part: number,
+    life: number,
+    delay: number,
+    seed: number
+  ): void {
+    const i = this.boltHead;
+    this.boltHead = (i + 1) % BOLT_POOL;
+    if (this.balive[i] === 0) this.boltsActive++;
+    this.balive[i] = 1;
+    this.bpx[i] = cx;
+    this.bpy[i] = cy;
+    this.bpz[i] = cz;
+    this.bdx[i] = dx;
+    this.bdy[i] = dy;
+    this.bdz[i] = dz;
+    this.v1.set(dx, dy, dz);
+    this.q.setFromUnitVectors(Y_AXIS, this.v1);
+    this.bq[i * 4] = this.q.x;
+    this.bq[i * 4 + 1] = this.q.y;
+    this.bq[i * 4 + 2] = this.q.z;
+    this.bq[i * 4 + 3] = this.q.w;
+    this.bsx[i] = th;
+    this.bsy[i] = len;
+    this.bsz[i] = th;
+    this.blife[i] = life + delay;
+    this.bmax[i] = life;
+    this.bkind[i] = kind;
+    this.bpart[i] = part;
+    this.bc1[i * 3] = this.bcA[0];
+    this.bc1[i * 3 + 1] = this.bcA[1];
+    this.bc1[i * 3 + 2] = this.bcA[2];
+    this.bc2[i * 3] = this.bcA[3];
+    this.bc2[i * 3 + 1] = this.bcA[4];
+    this.bc2[i * 3 + 2] = this.bcA[5];
+    this.bseed[i] = seed;
+    // hidden until update() positions it
+    this.m4.compose(this.v1.set(0, -999, 0), this.q.identity(), this.zeroScale);
+    this.bolts.setMatrixAt(i, this.m4);
+    this.boltMatDirty = true;
+  }
+
+  /** One lightning step: wide coloured aura box + white-hot inner core box + crisp elbow pixel node. */
+  private emitBoltSeg(ax: number, ay: number, az: number, bx: number, by: number, bz: number, th: number, life: number, seed: number): void {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let dz = bz - az;
+    const l = Math.hypot(dx, dy, dz);
+    if (l < 1e-3) return;
+    dx /= l;
+    dy /= l;
+    dz /= l;
+    const mx = (ax + bx) * 0.5;
+    const my = (ay + by) * 0.5;
+    const mz = (az + bz) * 0.5;
+    this.addBolt(mx, my, mz, dx, dy, dz, l + th * 1.8, th * 2.6, 0, 0, life, 0, seed);
+    this.addBolt(mx, my, mz, dx, dy, dz, l + th * 1.3, th * 0.85, 0, 1, life, 0, seed);
+    this.addBolt(bx, by, bz, dx, dy, dz, th * 1.9, th * 1.9, 0, 2, life, 0, seed);
+  }
+
+  /**
+   * Multi-segment stair-stepped jagged 3D pixel lightning between two points: quantised elbows, a coloured
+   * aura + white-hot core per step, bright elbow nodes and forked branching sub-bolts. Flickers sharply, then snaps off.
+   */
+  spawnPixelLightning(
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    segs: number,
+    jitter: number,
+    thickness: number,
+    life: number,
+    primaryHex: number,
+    secondaryHex: number,
+    branches = 2
+  ): void {
+    let ux = x1 - x0;
+    let uy = y1 - y0;
+    let uz = z1 - z0;
+    const L = Math.hypot(ux, uy, uz);
+    if (L < 0.05) return;
+    ux /= L;
+    uy /= L;
+    uz /= L;
+    let ax = 0;
+    let ay = 1;
+    let az = 0;
+    if (Math.abs(uy) > 0.92) {
+      ax = 1;
+      ay = 0;
+    }
+    let px = uy * az - uz * ay;
+    let py = uz * ax - ux * az;
+    let pz = ux * ay - uy * ax;
+    const pl = Math.hypot(px, py, pz) || 1;
+    px /= pl;
+    py /= pl;
+    pz /= pl;
+    const qx = uy * pz - uz * py;
+    const qy = uz * px - ux * pz;
+    const qz = ux * py - uy * px;
+    const n = Math.max(2, Math.min(24, segs | 0));
+    this.setBoltRgb(primaryHex, secondaryHex);
+    const pts = this.boltPts;
+    const grid = Math.max(0.09, thickness * 1.5);
+    pts[0] = x0;
+    pts[1] = y0;
+    pts[2] = z0;
+    for (let i = 1; i < n; i++) {
+      const t = i / n;
+      const env = 0.35 + 0.65 * Math.sin(Math.PI * t);
+      const o1 = (Math.random() * 2 - 1) * jitter * env;
+      const o2 = (Math.random() * 2 - 1) * jitter * env;
+      pts[i * 3] = Math.round((x0 + ux * L * t + px * o1 + qx * o2) / grid) * grid;
+      pts[i * 3 + 1] = Math.round((y0 + uy * L * t + py * o1 + qy * o2) / grid) * grid;
+      pts[i * 3 + 2] = Math.round((z0 + uz * L * t + pz * o1 + qz * o2) / grid) * grid;
+    }
+    pts[n * 3] = x1;
+    pts[n * 3 + 1] = y1;
+    pts[n * 3 + 2] = z1;
+    const seed = Math.random() * 100;
+    for (let i = 0; i < n; i++) {
+      this.emitBoltSeg(pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2], pts[i * 3 + 3], pts[i * 3 + 4], pts[i * 3 + 5], thickness, life, seed + i);
+    }
+    // forked branches
+    for (let b = 0; b < branches; b++) {
+      const k = 1 + Math.floor(Math.random() * Math.max(1, n - 1));
+      let cx = pts[k * 3];
+      let cy = pts[k * 3 + 1];
+      let cz = pts[k * 3 + 2];
+      const s1 = Math.random() * 2 - 1;
+      const s2 = Math.random() * 2 - 1;
+      let dx = ux * 0.75 + (px * s1 + qx * s2) * 0.95;
+      let dy = uy * 0.75 + (py * s1 + qy * s2) * 0.95;
+      let dz = uz * 0.75 + (pz * s1 + qz * s2) * 0.95;
+      const dl = Math.hypot(dx, dy, dz) || 1;
+      dx /= dl;
+      dy /= dl;
+      dz /= dl;
+      const blen = L * (0.12 + Math.random() * 0.16);
+      const m = 3;
+      for (let j = 1; j <= m; j++) {
+        const j1 = (Math.random() * 2 - 1) * jitter * 0.35;
+        const j2 = (Math.random() * 2 - 1) * jitter * 0.35;
+        const nx = Math.round((cx + dx * (blen / m) + px * j1 + qx * j2) / grid) * grid;
+        const ny = Math.round((cy + dy * (blen / m) + py * j1 + qy * j2) / grid) * grid;
+        const nz = Math.round((cz + dz * (blen / m) + pz * j1 + qz * j2) / grid) * grid;
+        this.emitBoltSeg(cx, cy, cz, nx, ny, nz, thickness * 0.7, life * 0.85, seed + 40 + b * 7 + j);
+        cx = nx;
+        cy = ny;
+        cz = nz;
+      }
+    }
+  }
+
+  /** Razor white-hot laser core inside a chromatic prism sheath (+ glowing end flares). */
+  spawnPixelBeam(
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    thickness: number,
+    life: number,
+    coreHex: number,
+    sheathHex: number
+  ): void {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dz = z1 - z0;
+    const l = Math.hypot(dx, dy, dz);
+    if (l < 0.05) return;
+    dx /= l;
+    dy /= l;
+    dz /= l;
+    const mx = (x0 + x1) * 0.5;
+    const my = (y0 + y1) * 0.5;
+    const mz = (z0 + z1) * 0.5;
+    const seed = Math.random() * 50;
+    // chromatic outer fringe (hue-shifted sheath), then the sheath, then the white-hot core
+    this.col.setHex(sheathHex).offsetHSL(-0.14, 0, 0);
+    this.bcA[0] = this.col.r * 0.8;
+    this.bcA[1] = this.col.g * 0.8;
+    this.bcA[2] = this.col.b * 0.8;
+    this.col.setHex(coreHex);
+    this.bcA[3] = this.col.r;
+    this.bcA[4] = this.col.g;
+    this.bcA[5] = this.col.b;
+    this.addBolt(mx, my, mz, dx, dy, dz, l, thickness * 4.4, 1, 0, life, 0, seed);
+    this.setBoltRgb(sheathHex, coreHex, 1.25, 1.5);
+    this.addBolt(mx, my, mz, dx, dy, dz, l, thickness * 2.3, 1, 0, life, 0, seed + 1);
+    this.addBolt(mx, my, mz, dx, dy, dz, l + thickness, thickness * 0.9, 1, 1, life, 0, seed + 2);
+    this.addBolt(x0, y0, z0, dx, dy, dz, thickness * 3.4, thickness * 3.4, 1, 2, life, 0, seed + 3);
+    this.addBolt(x1, y1, z1, dx, dy, dz, thickness * 2.6, thickness * 2.6, 1, 2, life, 0, seed + 4);
+  }
+
+  /** Anime iaijutsu spatial cut-line: lingers brightly, then tightens razor-thin. `delay` staggers multi-cut cages. */
+  spawnCutLine(
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    thickness: number,
+    life: number,
+    coreHex: number,
+    glowHex: number,
+    delay = 0
+  ): void {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dz = z1 - z0;
+    const l = Math.hypot(dx, dy, dz);
+    if (l < 0.05) return;
+    dx /= l;
+    dy /= l;
+    dz /= l;
+    const mx = (x0 + x1) * 0.5;
+    const my = (y0 + y1) * 0.5;
+    const mz = (z0 + z1) * 0.5;
+    const seed = Math.random() * 50;
+    this.setBoltRgb(glowHex, coreHex, 0.95, 1.6);
+    this.addBolt(mx, my, mz, dx, dy, dz, l, thickness * 4, 2, 0, life, delay, seed);
+    this.addBolt(mx, my, mz, dx, dy, dz, l, thickness * 1.2, 2, 1, life, delay, seed + 1);
+    this.addBolt(x1, y1, z1, dx, dy, dz, thickness * 2.6, thickness * 2.6, 2, 2, life, delay, seed + 2);
+  }
+
+  /** Stepped cyber-grid boxes flashing in sequence along a vector (digital rail pulse). */
+  spawnMatrixRail(
+    x0: number,
+    y0: number,
+    z0: number,
+    x1: number,
+    y1: number,
+    z1: number,
+    segs: number,
+    thickness: number,
+    life: number,
+    primaryHex: number,
+    coreHex: number
+  ): void {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dz = z1 - z0;
+    const l = Math.hypot(dx, dy, dz);
+    if (l < 0.05) return;
+    dx /= l;
+    dy /= l;
+    dz /= l;
+    const n = Math.max(2, Math.min(28, segs | 0));
+    const step = l / n;
+    this.setBoltRgb(primaryHex, coreHex, 1, 1.4);
+    for (let i = 0; i < n; i++) {
+      const t = (i + 0.5) * step;
+      const cx = x0 + dx * t;
+      const cy = y0 + dy * t;
+      const cz = z0 + dz * t;
+      this.addBolt(cx, cy, cz, dx, dy, dz, step * 0.66, thickness * 2.3, 3, 0, life, 0, i);
+      this.addBolt(cx, cy, cz, dx, dy, dz, step * 0.42, thickness * 0.95, 3, 1, life, 0, i);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Style helpers
+  // -------------------------------------------------------------------------
+
+  private frameOf(fx: number, fy: number, fz: number): void {
+    let rx = -fz;
+    let rz = fx;
+    const rl = Math.hypot(rx, rz);
+    if (rl < 1e-3) {
+      rx = 1;
+      rz = 0;
+    } else {
+      rx /= rl;
+      rz /= rl;
+    }
+    this.fr[0] = rx;
+    this.fr[1] = 0;
+    this.fr[2] = rz;
+    this.fr[3] = -rz * fy;
+    this.fr[4] = rz * fx - rx * fz;
+    this.fr[5] = rx * fy;
+  }
+
+  /** Slash span endpoints A -> B written to this.sa, centred on o + f*dist along the rolled sweep axis. */
+  private slashSpan(ox: number, oy: number, oz: number, fx: number, fy: number, fz: number, roll: number, dist: number, half: number): void {
+    this.frameOf(fx, fy, fz);
+    const c = Math.cos(roll);
+    const s = Math.sin(roll);
+    const ax = this.fr[0] * c + this.fr[3] * s;
+    const ay = this.fr[1] * c + this.fr[4] * s;
+    const az = this.fr[2] * c + this.fr[5] * s;
+    const cx = ox + fx * dist;
+    const cy = oy + fy * dist - 0.1;
+    const cz = oz + fz * dist;
+    const sa = this.sa;
+    sa[0] = cx - ax * half;
+    sa[1] = cy - ay * half;
+    sa[2] = cz - az * half;
+    sa[3] = cx + ax * half;
+    sa[4] = cy + ay * half;
+    sa[5] = cz + az * half;
+  }
+
+  /** One fluttering flat sakura petal (pink / white / crimson). */
+  private spawnPetal(x: number, y: number, z: number, vx: number, vy: number, vz: number): void {
+    const k = Math.random();
+    let r = 1.9;
+    let g = 0.55;
+    let b = 0.8;
+    if (k > 0.78) {
+      r = 1.9;
+      g = 0.2;
+      b = 0.42;
+    } else if (k > 0.45) {
+      r = 2;
+      g = 1.45;
+      b = 1.7;
+    }
+    this.spawnVoxel(x, y, z, vx, vy, vz, 1.7 + Math.random() * 1.3, 0.1 + Math.random() * 0.09, r, g, b, 1);
+  }
+
+  private petalsAlongSpan(count: number, speed: number): void {
+    const sa = this.sa;
+    for (let k = 0; k < count; k++) {
+      const t = Math.random();
+      this.spawnPetal(
+        sa[0] + (sa[3] - sa[0]) * t,
+        sa[1] + (sa[4] - sa[1]) * t,
+        sa[2] + (sa[5] - sa[2]) * t,
+        (Math.random() - 0.5) * speed,
+        (Math.random() - 0.2) * speed * 0.8 + 0.8,
+        (Math.random() - 0.5) * speed
+      );
+    }
+  }
+
+  private petalStorm(x: number, y: number, z: number, count: number, radius: number, speed: number): void {
+    for (let k = 0; k < count; k++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = radius * (0.2 + Math.random() * 0.8);
+      this.spawnPetal(
+        x + Math.cos(a) * r * 0.4,
+        y + (Math.random() - 0.3) * 1.2,
+        z + Math.sin(a) * r * 0.4,
+        Math.cos(a + 1.3) * speed * (0.4 + Math.random() * 0.6),
+        1 + Math.random() * speed * 0.6,
+        Math.sin(a + 1.3) * speed * (0.4 + Math.random() * 0.6)
+      );
+    }
+  }
+
+  /** Diamond starburst of cyan / magenta / white voxels (laser flare). */
+  private starburst(x: number, y: number, z: number, size: number): void {
+    for (let k = 0; k < 8; k++) {
+      const a = (k / 8) * Math.PI * 2;
+      const major = k % 2 === 0;
+      const sp = (major ? 11 : 6.5) * size;
+      const rr = major ? 0.1 : 0.0;
+      this.spawnVoxel(
+        x,
+        y,
+        z,
+        Math.cos(a) * sp,
+        Math.sin(a) * sp * 0.8 + rr,
+        (Math.random() - 0.5) * 1.5,
+        0.3 + Math.random() * 0.12,
+        major ? 0.17 : 0.12,
+        major ? 2 : 0.25,
+        major ? 2 : 1.7,
+        2
+      );
+    }
+    this.spawnVoxel(x, y, z, 0, 0, 0, 0.22, 0.3 * size, 2, 2, 2);
+  }
+
+  private spawnStyleRobot(kind: number, ox: number, oy: number, oz: number, fx: number, fy: number, fz: number, ch: number): void {
+    const P = STYLE_PRIMARY[1];
+    const S = STYLE_SECONDARY[1];
+    const sa = this.sa;
+    const gy = oy - 0.35;
+    switch (kind) {
+      case AttackKind.Slash1:
+      case AttackKind.Slash2:
+        this.slashSpan(ox, oy, oz, fx, fy, fz, kind === AttackKind.Slash1 ? -0.5 : 0.5, 2.3, 2.5);
+        this.spawnMatrixRail(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 9, 0.05, 0.3, P, S);
+        this.burst(sa[3], sa[4], sa[5], 7, 5, 2, P, 0.35, 0.09);
+        break;
+      case AttackKind.Slash3:
+        for (let k = 0; k < 2; k++) {
+          this.slashSpan(ox, oy, oz, fx, fy, fz, k === 0 ? -0.75 : 0.75, 2.4, 2.8);
+          this.spawnMatrixRail(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 10, 0.055, 0.34, P, S);
+        }
+        this.burst(ox + fx * 2.4, oy + fy * 2.4, oz + fz * 2.4, 12, 7, 2, P, 0.4, 0.1);
+        break;
+      case AttackKind.FlashWave: {
+        const len = 9 + ch * 12;
+        this.frameOf(fx, fy, fz);
+        for (let k = -1; k <= 1; k++) {
+          const ox2 = ox + this.fr[0] * k * 0.7;
+          const oy2 = oy + this.fr[1] * k * 0.7 - 0.1;
+          const oz2 = oz + this.fr[2] * k * 0.7;
+          this.spawnMatrixRail(ox2 + fx * 1.4, oy2 + fy * 1.4, oz2 + fz * 1.4, ox2 + fx * len, oy2 + fy * len, oz2 + fz * len, 12, k === 0 ? 0.07 : 0.045, 0.36, P, S);
+        }
+        break;
+      }
+      case AttackKind.Uppercut: {
+        const px = ox + fx * 1.3;
+        const pz = oz + fz * 1.3;
+        this.frameOf(fx, fy, fz);
+        for (let k = -1; k <= 1; k++) {
+          this.spawnMatrixRail(px + this.fr[0] * k * 0.45, oy - 0.8, pz + this.fr[2] * k * 0.45, px + this.fr[0] * k * 0.45, oy + 5.4, pz + this.fr[2] * k * 0.45, 11, k === 0 ? 0.075 : 0.05, 0.4, P, S);
+        }
+        break;
+      }
+      case AttackKind.FlashSlam:
+      case AttackKind.FlashNova: {
+        const nova = kind === AttackKind.FlashNova;
+        const rad = nova ? 7 : 6.5;
+        for (let k = 0; k < 8; k++) {
+          const a = (k / 8) * Math.PI * 2 + 0.2;
+          this.spawnMatrixRail(ox + Math.cos(a) * 0.9, gy + 0.15, oz + Math.sin(a) * 0.9, ox + Math.cos(a) * rad, gy + 0.15, oz + Math.sin(a) * rad, 8, 0.05, 0.42, P, S);
+        }
+        this.spawnMatrixRail(ox, gy, oz, ox, gy + 9, oz, 12, 0.11, 0.5, P, S);
+        this.spawnShock(ox, gy + 0.08, oz, rad * 0.85, 0.42, P, false);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private spawnStyleFlame(kind: number, ox: number, oy: number, oz: number, fx: number, fy: number, fz: number, ch: number): void {
+    const sa = this.sa;
+    const gy = oy - 0.35;
+    const flames = (n: number): void => {
+      for (let k = 0; k < n; k++) {
+        const t = Math.random();
+        this.spawnFlame(
+          sa[0] + (sa[3] - sa[0]) * t,
+          sa[1] + (sa[4] - sa[1]) * t,
+          sa[2] + (sa[5] - sa[2]) * t,
+          (Math.random() - 0.5) * 2 + fx * 3,
+          1.5 + Math.random() * 4.5,
+          (Math.random() - 0.5) * 2 + fz * 3,
+          0.5 + Math.random() * 0.4,
+          0.22 + Math.random() * 0.16
+        );
+      }
+    };
+    switch (kind) {
+      case AttackKind.Slash1:
+      case AttackKind.Slash2:
+        this.slashSpan(ox, oy, oz, fx, fy, fz, kind === AttackKind.Slash1 ? -0.5 : 0.5, 2.2, 2.4);
+        flames(14);
+        this.spawnFlameBurst(sa[3], sa[4], sa[5], 5);
+        break;
+      case AttackKind.Slash3:
+        for (let k = 0; k < 2; k++) {
+          this.slashSpan(ox, oy, oz, fx, fy, fz, k === 0 ? -0.75 : 0.75, 2.3, 2.7);
+          flames(14);
+        }
+        this.spawnFlameBurst(ox + fx * 2.4, oy + fy * 2.4, oz + fz * 2.4, 14);
+        break;
+      case AttackKind.FlashWave:
+        // molten fireball flare at the release
+        this.spawnFlameBurst(ox + fx * 1.8, oy + fy * 1.8 - 0.1, oz + fz * 1.8, 12 + Math.round(ch * 10));
+        this.burst(ox + fx * 1.8, oy + fy * 1.8, oz + fz * 1.8, 8, 6, 1, 0xffb347, 0.4, 0.12);
+        break;
+      case AttackKind.Uppercut:
+        // lava pillar
+        for (let k = 0; k < 20; k++) {
+          this.spawnFlame(
+            ox + fx * 1.3 + (Math.random() - 0.5) * 0.9,
+            oy - 0.8 + Math.random() * 1.2,
+            oz + fz * 1.3 + (Math.random() - 0.5) * 0.9,
+            (Math.random() - 0.5) * 1.4,
+            7 + Math.random() * 7,
+            (Math.random() - 0.5) * 1.4,
+            0.55 + Math.random() * 0.45,
+            0.24 + Math.random() * 0.16
+          );
+        }
+        break;
+      case AttackKind.FlashSlam:
+      case AttackKind.FlashNova: {
+        const nova = kind === AttackKind.FlashNova;
+        this.flameRing(ox, gy + 0.25, oz, 22, nova ? 7 : 6, false);
+        this.flameRing(ox, gy + 0.25, oz, 20, nova ? 11 : 10, false);
+        for (let k = 0; k < 24; k++) {
+          const a = Math.random() * Math.PI * 2;
+          const r = Math.random() * 1.1;
+          this.spawnFlame(
+            ox + Math.cos(a) * r,
+            gy + 0.2 + Math.random() * 0.6,
+            oz + Math.sin(a) * r,
+            Math.cos(a) * 1.2,
+            9 + Math.random() * 9,
+            Math.sin(a) * 1.2,
+            0.6 + Math.random() * 0.55,
+            0.3 + Math.random() * 0.2
+          );
+        }
+        this.burst(ox, gy + 0.4, oz, 22, 11, 7, 0xff7a1a, 0.6, 0.15);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private spawnStyleLaser(kind: number, ox: number, oy: number, oz: number, fx: number, fy: number, fz: number, ch: number): void {
+    const sa = this.sa;
+    const gy = oy - 0.35;
+    const MAG = STYLE_PRIMARY[3];
+    const CY = STYLE_SECONDARY[3];
+    switch (kind) {
+      case AttackKind.Slash1:
+      case AttackKind.Slash2: {
+        const s1 = kind === AttackKind.Slash1;
+        this.slashSpan(ox, oy, oz, fx, fy, fz, s1 ? -0.5 : 0.5, 2.3, 2.7);
+        this.spawnPixelBeam(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 0.06, 0.18, 0xffffff, s1 ? MAG : CY);
+        this.burst(sa[3], sa[4], sa[5], 6, 6, 1, s1 ? CY : MAG, 0.3, 0.09);
+        break;
+      }
+      case AttackKind.Slash3:
+        this.slashSpan(ox, oy, oz, fx, fy, fz, -0.75, 2.4, 3);
+        this.spawnPixelBeam(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 0.07, 0.22, 0xffffff, MAG);
+        this.slashSpan(ox, oy, oz, fx, fy, fz, 0.75, 2.4, 3);
+        this.spawnPixelBeam(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 0.07, 0.22, 0xffffff, CY);
+        this.starburst(ox + fx * 2.4, oy + fy * 2.4 - 0.1, oz + fz * 2.4, 0.9);
+        break;
+      case AttackKind.FlashWave: {
+        // long piercing hyper-laser down the wave corridor
+        const len = 14 + ch * 14;
+        const th = 0.12 + ch * 0.08;
+        this.spawnPixelBeam(ox + fx * 1.2, oy + fy * 1.2 - 0.1, oz + fz * 1.2, ox + fx * len, oy + fy * len - 0.1, oz + fz * len, th, 0.28, 0xffffff, MAG);
+        this.frameOf(fx, fy, fz);
+        this.spawnPixelBeam(
+          ox + fx * 1.2 + this.fr[3] * 0.28,
+          oy + fy * 1.2 - 0.1 + this.fr[4] * 0.28,
+          oz + fz * 1.2 + this.fr[5] * 0.28,
+          ox + fx * len * 0.8 + this.fr[3] * 0.28,
+          oy + fy * len * 0.8 - 0.1 + this.fr[4] * 0.28,
+          oz + fz * len * 0.8 + this.fr[5] * 0.28,
+          th * 0.45,
+          0.22,
+          0xffffff,
+          CY
+        );
+        this.starburst(ox + fx * 1.6, oy + fy * 1.6 - 0.1, oz + fz * 1.6, 1.1 + ch * 0.6);
+        break;
+      }
+      case AttackKind.Uppercut:
+        this.spawnPixelBeam(ox + fx * 1.3, oy - 0.8, oz + fz * 1.3, ox + fx * 1.3, oy + 8.5, oz + fz * 1.3, 0.1, 0.26, 0xffffff, MAG);
+        this.starburst(ox + fx * 1.3, oy + 0.6, oz + fz * 1.3, 0.8);
+        break;
+      case AttackKind.FlashSlam:
+      case AttackKind.FlashNova: {
+        const nova = kind === AttackKind.FlashNova;
+        // vertical orbital laser strikes
+        this.spawnPixelBeam(ox, gy + 32, oz, ox, gy, oz, nova ? 0.2 : 0.26, 0.4, 0xffffff, MAG);
+        const n = nova ? 6 : 2;
+        for (let k = 0; k < n; k++) {
+          const a = (k / n) * Math.PI * 2 + 0.3;
+          const r = nova ? 4.2 : 3;
+          this.spawnPixelBeam(ox + Math.cos(a) * r, gy + 28, oz + Math.sin(a) * r, ox + Math.cos(a) * r, gy, oz + Math.sin(a) * r, 0.1, 0.32, 0xffffff, k % 2 === 0 ? CY : MAG);
+        }
+        this.starburst(ox, gy + 0.6, oz, 1.4);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  private electricGroundForks(ox: number, gy: number, oz: number, count: number, minR: number, maxR: number): void {
+    const P = STYLE_PRIMARY[4];
+    const S = STYLE_SECONDARY[4];
+    const off = Math.random() * 6.28;
+    for (let k = 0; k < count; k++) {
+      const a = off + (k / count) * Math.PI * 2 + (Math.random() - 0.5) * 0.4;
+      const r = minR + Math.random() * (maxR - minR);
+      this.spawnPixelLightning(ox + Math.cos(a) * 0.6, gy + 0.2, oz + Math.sin(a) * 0.6, ox + Math.cos(a) * r, gy + 0.25, oz + Math.sin(a) * r, 7, 0.5, 0.075, 0.3, P, S, 1);
+    }
+  }
+
+  private spawnStyleElectric(kind: number, ox: number, oy: number, oz: number, fx: number, fy: number, fz: number, ch: number): void {
+    const P = STYLE_PRIMARY[4];
+    const S = STYLE_SECONDARY[4];
+    const sa = this.sa;
+    const gy = oy - 0.35;
+    switch (kind) {
+      case AttackKind.Slash1:
+      case AttackKind.Slash2:
+        this.slashSpan(ox, oy, oz, fx, fy, fz, kind === AttackKind.Slash1 ? -0.5 : 0.5, 2.3, 2.7);
+        this.spawnPixelLightning(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 8, 0.45, 0.07, 0.22, P, S, 2);
+        this.burst(sa[3], sa[4], sa[5], 6, 7, 2, P, 0.3, 0.08);
+        break;
+      case AttackKind.Slash3:
+        // twin crossing X
+        this.slashSpan(ox, oy, oz, fx, fy, fz, -0.75, 2.4, 3);
+        this.spawnPixelLightning(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 9, 0.5, 0.08, 0.26, P, S, 2);
+        this.slashSpan(ox, oy, oz, fx, fy, fz, 0.75, 2.4, 3);
+        this.spawnPixelLightning(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 9, 0.5, 0.08, 0.26, P, S, 2);
+        this.burst(ox + fx * 2.4, oy + fy * 2.4, oz + fz * 2.4, 14, 9, 3, P, 0.35, 0.09);
+        this.burst(ox + fx * 2.4, oy + fy * 2.4, oz + fz * 2.4, 6, 8, 3, 0xfacc15, 0.3, 0.08);
+        break;
+      case AttackKind.FlashWave: {
+        const len = 12 + ch * 16;
+        this.spawnPixelLightning(ox + fx * 1.2, oy + fy * 1.2 - 0.1, oz + fz * 1.2, ox + fx * len, oy + fy * len - 0.1, oz + fz * len, 14, 0.75, 0.1 + ch * 0.04, 0.3, P, S, 3);
+        break;
+      }
+      case AttackKind.Uppercut: {
+        const px = ox + fx * 1.3;
+        const pz = oz + fz * 1.3;
+        for (let k = 0; k < 3; k++) {
+          const a = (k / 3) * Math.PI * 2;
+          this.spawnPixelLightning(px + Math.cos(a) * 0.55, oy - 0.8, pz + Math.sin(a) * 0.55, px + Math.cos(a + 1.6) * 0.5, oy + 4.2, pz + Math.sin(a + 1.6) * 0.5, 9, 0.35, 0.07, 0.3, P, S, 1);
+        }
+        this.spawnPixelLightning(px, oy + 3.8, pz, px + (Math.random() - 0.5) * 3, oy + 9, pz + (Math.random() - 0.5) * 3, 8, 0.6, 0.09, 0.28, P, S, 3);
+        break;
+      }
+      case AttackKind.FlashSlam:
+      case AttackKind.FlashNova:
+        this.spawnPixelLightning(ox, gy + 26, oz, ox, gy, oz, 18, 0.95, 0.15, 0.38, P, S, 4);
+        this.electricGroundForks(ox, gy, oz, 6, 5.5, 9);
+        this.burst(ox, gy + 0.3, oz, 18, 11, 6, P, 0.5, 0.12);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private spawnStyleKatana(kind: number, ox: number, oy: number, oz: number, fx: number, fy: number, fz: number, ch: number): void {
+    const P = STYLE_PRIMARY[5];
+    const sa = this.sa;
+    const gy = oy - 0.35;
+    switch (kind) {
+      case AttackKind.Slash1:
+      case AttackKind.Slash2:
+        this.slashSpan(ox, oy, oz, fx, fy, fz, kind === AttackKind.Slash1 ? -0.5 : 0.5, 2.4, 3.6);
+        this.spawnCutLine(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 0.045, 0.55, 0xffffff, P);
+        this.petalsAlongSpan(9, 4);
+        break;
+      case AttackKind.Slash3: {
+        this.slashSpan(ox, oy, oz, fx, fy, fz, -0.75, 2.4, 3.6);
+        this.spawnCutLine(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 0.05, 0.6, 0xffffff, P);
+        this.petalsAlongSpan(7, 5);
+        this.slashSpan(ox, oy, oz, fx, fy, fz, 0.75, 2.4, 3.6);
+        this.spawnCutLine(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 0.05, 0.6, 0xffffff, P, 0.05);
+        this.petalsAlongSpan(7, 5);
+        this.slashSpan(ox, oy, oz, fx, fy, fz, Math.PI / 2, 2.4, 3.2);
+        this.spawnCutLine(sa[0], sa[1], sa[2], sa[3], sa[4], sa[5], 0.045, 0.6, 0xffffff, P, 0.1);
+        this.petalStorm(ox + fx * 2.4, oy + fy * 2.4, oz + fz * 2.4, 12, 2.5, 4.5);
+        break;
+      }
+      case AttackKind.FlashWave: {
+        const len = 8 + ch * 10;
+        this.spawnCutLine(ox + fx * 1.0, oy + fy * 1.0 - 0.1, oz + fz * 1.0, ox + fx * len, oy + fy * len - 0.1, oz + fz * len, 0.05 + ch * 0.02, 0.5, 0xffffff, P);
+        this.petalStorm(ox + fx * 2, oy + fy * 2, oz + fz * 2, 8, 2, 3.5);
+        break;
+      }
+      case AttackKind.Uppercut: {
+        const px = ox + fx * 1.3;
+        const pz = oz + fz * 1.3;
+        this.frameOf(fx, fy, fz);
+        for (let k = 0; k < 2; k++) {
+          const side = k === 0 ? -0.38 : 0.38;
+          this.spawnCutLine(px + this.fr[0] * side, oy - 0.8, pz + this.fr[2] * side, px - this.fr[0] * side * 0.5, oy + 5.6, pz - this.fr[2] * side * 0.5, 0.05, 0.55, 0xffffff, P, k * 0.06);
+        }
+        this.petalStorm(px, oy + 0.4, pz, 12, 1.4, 3);
+        break;
+      }
+      case AttackKind.FlashSlam:
+      case AttackKind.FlashNova: {
+        // 7-line Judgment Cut cage slashing through the target sphere in rapid succession
+        const cy = gy + 1.4;
+        for (let k = 0; k < 7; k++) {
+          const th = (k / 7) * Math.PI + 0.3;
+          const el = (((k * 3) % 7) - 3) * 0.3;
+          const ce = Math.cos(el);
+          const dx = Math.cos(th) * ce;
+          const dy = Math.sin(el);
+          const dz = Math.sin(th) * ce;
+          const R = 5.4;
+          this.spawnCutLine(ox - dx * R, cy - dy * R, oz - dz * R, ox + dx * R, cy + dy * R, oz + dz * R, 0.05, 0.5, 0xffffff, P, k * 0.035);
+        }
+        this.petalStorm(ox, gy + 0.8, oz, 26, 5, 7);
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /** Signature style spark layer for the colossal World Slash (the rift itself stays void-violet). */
+  private spawnStyleWorld(style: number, ox: number, oy: number, oz: number, fx: number, fy: number, fz: number): void {
+    const P = STYLE_PRIMARY[style];
+    const S = STYLE_SECONDARY[style];
+    this.frameOf(fx, fy, fz);
+    const ax = this.fr[3];
+    const ay = this.fr[4];
+    const az = this.fr[5];
+    switch (style) {
+      case 1:
+        for (let k = -1; k <= 1; k++) {
+          this.spawnMatrixRail(ox + fx * 4 + ax * k * 3, oy - 1 + fy * 4 + ay * k * 3, oz + fz * 4 + az * k * 3, ox + fx * 90 + ax * k * 3, oy - 1 + fy * 90 + ay * k * 3, oz + fz * 90 + az * k * 3, 28, 0.14, 0.9, P, S);
+        }
+        break;
+      case 2:
+        for (let k = 0; k < 36; k++) {
+          const t = 4 + Math.random() * 80;
+          this.spawnFlame(ox + fx * t + (Math.random() - 0.5) * 5, oy - 0.4 + fy * t + Math.random() * 3, oz + fz * t + (Math.random() - 0.5) * 5, (Math.random() - 0.5) * 4, 6 + Math.random() * 8, (Math.random() - 0.5) * 4, 0.8 + Math.random() * 0.7, 0.5 + Math.random() * 0.5);
+        }
+        break;
+      case 3:
+        this.spawnPixelBeam(ox + fx * 3, oy - 0.8 + fy * 3, oz + fz * 3, ox + fx * 110, oy - 0.8 + fy * 110, oz + fz * 110, 0.3, 0.6, 0xffffff, STYLE_PRIMARY[3]);
+        this.spawnPixelBeam(ox + fx * 3 + ax * 1.5, oy - 0.8 + fy * 3 + ay * 1.5, oz + fz * 3 + az * 1.5, ox + fx * 90 + ax * 1.5, oy - 0.8 + fy * 90 + ay * 1.5, oz + fz * 90 + az * 1.5, 0.16, 0.5, 0xffffff, STYLE_SECONDARY[3]);
+        break;
+      case 4:
+        for (let k = -1; k <= 1; k++) {
+          this.spawnPixelLightning(ox + fx * 3 + ax * k * 2.2, oy - 0.8 + fy * 3 + ay * k * 2.2, oz + fz * 3 + az * k * 2.2, ox + fx * 92 + ax * k * 4, oy - 0.8 + fy * 92 + ay * k * 4, oz + fz * 92 + az * k * 4, 22, 3.2, 0.24, 0.55, P, S, 4);
+        }
+        break;
+      case 5:
+        for (let k = -1; k <= 1; k++) {
+          this.spawnCutLine(ox + fx * 3 + ax * k * 2.6, oy - 0.8 + fy * 3 + ay * k * 2.6, oz + fz * 3 + az * k * 2.6, ox + fx * 100 + ax * k * 6, oy - 0.8 + fy * 100 + ay * k * 6, oz + fz * 100 + az * k * 6, 0.1, 1.0, 0xffffff, P, k === 0 ? 0 : 0.06);
+        }
+        this.petalStorm(ox + fx * 10, oy + 1, oz + fz * 10, 20, 8, 9);
+        break;
+      default:
+        break;
+    }
+  }
+
   /** streak >= 7 (PLASMA OVERDRIVE) switches the attack flames to cyan/magenta plasma. */
-  spawnAttack(p: AttackVfxPayload, streak = 0): void {
-    const plasma = streak >= 7;
+  spawnAttack(p: AttackVfxPayload, streak = 0, cursorStyle?: number): void {
+    const rawStyle = cursorStyle ?? p.cursorStyle ?? 0;
+    const style = rawStyle >= 0 && rawStyle < 6 ? rawStyle | 0 : 0;
+    const isWorld = p.kind === AttackKind.WorldSlash;
+    this.curStyle = isWorld ? 0 : style;
+    this.curTex = isWorld ? this.styleTex[0] : this.styleTex[style];
+    const fire = style === 0 || style === 2;
+    const plasma = streak >= 7 && fire;
     let fx = p.dx;
     let fy = p.dy;
     let fz = p.dz;
@@ -845,7 +1621,9 @@ export class VfxSystem {
     const ox = p.ox;
     const oy = p.oy;
     const oz = p.oz;
-    const c = p.colorHex;
+    // arc / burst colours: signature palette for styled cursors, the player's neon for Classic
+    const c = style === 0 || isWorld ? p.colorHex : STYLE_ARC_TINT[style];
+    const bc = style === 0 || isWorld ? p.colorHex : STYLE_PRIMARY[style];
     const ch = Math.max(0, Math.min(1, p.charge));
 
     switch (p.kind) {
@@ -858,54 +1636,62 @@ export class VfxSystem {
       case AttackKind.Slash3:
         this.spawnArc(ox, oy - 0.1, oz, fx, fy, fz, -0.75, false, -2.2, 2.2, 1.25, 0.32, c, 0, 2.3);
         this.spawnArc(ox, oy - 0.1, oz, fx, fy, fz, 0.75, false, 2.2, -2.2, 1.25, 0.32, c, 0.06, 2.3);
-        this.burst(ox + fx * 2.4, oy + fy * 2.4, oz + fz * 2.4, 10, 7, 2, c, 0.35, 0.12);
-        this.spawnFlameBurst(ox + fx * 2.2, oy + fy * 2.2, oz + fz * 2.2, 9, plasma);
-        this.spawnFlameBurst(ox + fx * 1.4, oy + fy * 1.4 - 0.1, oz + fz * 1.4, 5, plasma);
+        this.burst(ox + fx * 2.4, oy + fy * 2.4, oz + fz * 2.4, 10, 7, 2, bc, 0.35, 0.12);
+        if (fire) {
+          this.spawnFlameBurst(ox + fx * 2.2, oy + fy * 2.2, oz + fz * 2.2, 9, plasma);
+          this.spawnFlameBurst(ox + fx * 1.4, oy + fy * 1.4 - 0.1, oz + fz * 1.4, 5, plasma);
+        }
         break;
       case AttackKind.FlashWave:
-        this.spawnWave(ox, oy, oz, fx, fy, fz, ch, c, plasma);
-        this.spawnFlameBurst(ox + fx * 1.4, oy + fy * 1.4 - 0.1, oz + fz * 1.4, 6 + Math.round(ch * 14), plasma);
+        this.spawnWave(ox, oy, oz, fx, fy, fz, ch, bc, plasma, 1, 70, 0.45, false, c);
+        if (fire) this.spawnFlameBurst(ox + fx * 1.4, oy + fy * 1.4 - 0.1, oz + fz * 1.4, 6 + Math.round(ch * 14), plasma);
         this.spawnArc(ox, oy - 0.1, oz, fx, fy, fz, 0, false, 0, 0, 0.9, 0.2, c, 0, 1.6);
         break;
       case AttackKind.Uppercut:
         this.spawnArc(ox, oy - 0.8, oz, fx, 0, fz, 0, true, -0.4, 2.8, 1.4, 0.3, c, 0, 1.7);
         this.spawnArc(ox, oy - 0.8, oz, fx, 0, fz, 0, true, -0.8, 2.4, 1.0, 0.3, c, 0.05, 1.5);
-        this.burst(ox + fx * 1.5, oy - 0.9, oz + fz * 1.5, 14, 6, 6, c, 0.4, 0.12);
-        this.spawnFlameBurst(ox + fx * 1.3, oy - 0.8, oz + fz * 1.3, 8, plasma);
-        for (let k = 0; k < 8; k++) {
-          this.spawnFlame(
-            ox + fx * 1.2 + (Math.random() - 0.5) * 0.7,
-            oy - 0.7 + k * 0.3,
-            oz + fz * 1.2 + (Math.random() - 0.5) * 0.7,
-            (Math.random() - 0.5) * 1.2,
-            5 + Math.random() * 4,
-            (Math.random() - 0.5) * 1.2,
-            0.5 + Math.random() * 0.4,
-            0.22 + Math.random() * 0.14,
-            plasma
-          );
+        this.burst(ox + fx * 1.5, oy - 0.9, oz + fz * 1.5, 14, 6, 6, bc, 0.4, 0.12);
+        if (fire) {
+          this.spawnFlameBurst(ox + fx * 1.3, oy - 0.8, oz + fz * 1.3, 8, plasma);
+          for (let k = 0; k < 8; k++) {
+            this.spawnFlame(
+              ox + fx * 1.2 + (Math.random() - 0.5) * 0.7,
+              oy - 0.7 + k * 0.3,
+              oz + fz * 1.2 + (Math.random() - 0.5) * 0.7,
+              (Math.random() - 0.5) * 1.2,
+              5 + Math.random() * 4,
+              (Math.random() - 0.5) * 1.2,
+              0.5 + Math.random() * 0.4,
+              0.22 + Math.random() * 0.14,
+              plasma
+            );
+          }
         }
         break;
       case AttackKind.FlashSlam: {
         const gy = oy - 0.35;
-        this.spawnShock(ox, gy, oz, 7.8 * (1 + ch * 0.2), 0.5, c, true);
+        this.spawnShock(ox, gy, oz, 7.8 * (1 + ch * 0.2), 0.5, bc, true);
         this.spawnShock(ox, gy + 0.05, oz, 4.2, 0.32, 0xffffff, false);
-        this.burst(ox, gy + 0.2, oz, 34, 13, 5, c, 0.6, 0.18);
-        this.flameRing(ox, gy + 0.2, oz, 26, 9, plasma);
-        this.spawnFlameBurst(ox, gy + 0.3, oz, 12, plasma);
+        this.burst(ox, gy + 0.2, oz, 34, 13, 5, bc, 0.6, 0.18);
+        if (fire) {
+          this.flameRing(ox, gy + 0.2, oz, 26, 9, plasma);
+          this.spawnFlameBurst(ox, gy + 0.3, oz, 12, plasma);
+        }
         break;
       }
       case AttackKind.FlashNova: {
         const gy = oy - 0.35;
-        this.spawnShock(ox, gy, oz, 6.8, 0.55, c, true);
+        this.spawnShock(ox, gy, oz, 6.8, 0.55, bc, true);
         this.spawnShock(ox, oy + 0.15, oz, 4.6, 0.4, 0xffffff, false);
         for (let k = 0; k < 4; k++) {
           const a = (k / 4) * Math.PI * 2 + 0.4;
           this.spawnArc(ox, oy + 0.25, oz, Math.cos(a), 0, Math.sin(a), k % 2 === 0 ? -0.3 : 0.3, false, -1.2, 1.2, 1.3, 0.4, c, 0.02 * k, 1.4);
         }
-        this.burst(ox, gy + 0.3, oz, 26, 12, 3, c, 0.5, 0.15);
-        this.flameRing(ox, gy + 0.3, oz, 24, 8, plasma);
-        this.flameRing(ox, oy + 0.3, oz, 14, 5, plasma);
+        this.burst(ox, gy + 0.3, oz, 26, 12, 3, bc, 0.5, 0.15);
+        if (fire) {
+          this.flameRing(ox, gy + 0.3, oz, 24, 8, plasma);
+          this.flameRing(ox, oy + 0.3, oz, 14, 5, plasma);
+        }
         break;
       }
       case AttackKind.WorldSlash: {
@@ -950,10 +1736,32 @@ export class VfxSystem {
             white ? 2 : 0.92 * tone
           );
         }
+        if (style > 0) this.spawnStyleWorld(style, ox, oy, oz, fx, fy, fz);
         break;
       }
       default:
         this.spawnArc(ox, oy - 0.1, oz, fx, fy, fz, -0.5, false, -1.9, 1.9, 1.0, 0.26, c, 0, 2.1);
+        break;
+    }
+
+    if (isWorld) return;
+    switch (style) {
+      case 1:
+        this.spawnStyleRobot(p.kind, ox, oy, oz, fx, fy, fz, ch);
+        break;
+      case 2:
+        this.spawnStyleFlame(p.kind, ox, oy, oz, fx, fy, fz, ch);
+        break;
+      case 3:
+        this.spawnStyleLaser(p.kind, ox, oy, oz, fx, fy, fz, ch);
+        break;
+      case 4:
+        this.spawnStyleElectric(p.kind, ox, oy, oz, fx, fy, fz, ch);
+        break;
+      case 5:
+        this.spawnStyleKatana(p.kind, ox, oy, oz, fx, fy, fz, ch);
+        break;
+      default:
         break;
     }
   }
@@ -1125,7 +1933,12 @@ export class VfxSystem {
     kind: number,
     colorHex: number,
     flameBoost = false,
-    plasma = false
+    plasma = false,
+    dx = 0,
+    dy = 0,
+    dz = -1,
+    charge = 0,
+    cursorStyle = 0
   ): void {
     let nl = Math.hypot(nx, ny, nz);
     if (nl < 1e-4) {
@@ -1150,6 +1963,8 @@ export class VfxSystem {
     const tintR = this.col.r;
     const tintG = this.col.g;
     const tintB = this.col.b;
+    const style = cursorStyle >= 0 && cursorStyle < 6 ? cursorStyle | 0 : 0;
+    const hot = FISSURE_HOT[style];
 
     for (let k = 0; k < chips; k++) {
       const sp = (isWorld ? 9.5 : crater ? 6.5 : heavy ? 5.0 : 3.5) * (0.45 + Math.random() * 0.9);
@@ -1166,9 +1981,9 @@ export class VfxSystem {
         vg = 0.28;
         vb = 1.65;
       } else if (rMode < 0.35) {
-        vr = 2;
-        vg = 0.72;
-        vb = 0.14;
+        vr = hot[0];
+        vg = hot[1] * 0.92;
+        vb = hot[2];
       } else if (rMode < 0.62) {
         vr = tintR * 1.4;
         vg = tintG * 1.4;
@@ -1204,6 +2019,294 @@ export class VfxSystem {
         plasma,
         isWorld
       );
+    }
+
+    // genuine 3D small-cube pixel fissure embedded into the struck surface
+    this.stampFissure(x, y, z, nx, ny, nz, kind, dx, dy, dz, charge, style);
+  }
+
+  /** Add one fissure cube (trench / rubble / hot core) to the pool. Uses this.fisBase / this.fisN as the surface frame. */
+  private addFissure(
+    x: number,
+    y: number,
+    z: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    kind: number,
+    hr: number,
+    hg: number,
+    hb: number,
+    spin: number
+  ): void {
+    const i = this.fsHead;
+    this.fsHead = (i + 1) % FISSURE_POOL;
+    if (this.fsAlive[i] === 0) this.fsActive++;
+    this.fsAlive[i] = 1;
+    this.fsPos[i * 3] = x;
+    this.fsPos[i * 3 + 1] = y;
+    this.fsPos[i * 3 + 2] = z;
+    this.fsNrm[i * 3] = this.fisN.x;
+    this.fsNrm[i * 3 + 1] = this.fisN.y;
+    this.fsNrm[i * 3 + 2] = this.fisN.z;
+    if (spin !== 0) {
+      this.q2.setFromAxisAngle(this.fisN, spin);
+      this.q.copy(this.q2).multiply(this.fisBase);
+    } else {
+      this.q.copy(this.fisBase);
+    }
+    this.fsQ[i * 4] = this.q.x;
+    this.fsQ[i * 4 + 1] = this.q.y;
+    this.fsQ[i * 4 + 2] = this.q.z;
+    this.fsQ[i * 4 + 3] = this.q.w;
+    this.fsScl[i * 3] = sx;
+    this.fsScl[i * 3 + 1] = sy;
+    this.fsScl[i * 3 + 2] = sz;
+    this.fsHot[i * 3] = hr;
+    this.fsHot[i * 3 + 1] = hg;
+    this.fsHot[i * 3 + 2] = hb;
+    this.fsAge[i] = 0;
+    this.fsMax[i] = FISSURE_COOL + FISSURE_SINK + Math.random() * 1.4;
+    this.fsSeed[i] = Math.random();
+    this.fsKind[i] = kind;
+    this.writeFissure(i, this.flameTime);
+    this.fsMatDirty = true;
+    this.fsColDirty = true;
+  }
+
+  /** Stamp matrix + colour of one fissure cube for its current age. */
+  private writeFissure(i: number, ft: number): void {
+    const age = this.fsAge[i];
+    const max = this.fsMax[i];
+    const kind = this.fsKind[i];
+    const seed = this.fsSeed[i];
+    let h = 0;
+    if (kind === 2) h = Math.max(0, 1 - age / FISSURE_COOL);
+    else if (kind === 1) h = 0.2 * Math.max(0, 1 - age / (FISSURE_COOL * 0.55));
+    const pulse = kind === 2 ? 0.86 + 0.14 * Math.sin(ft * 13 + seed * 40) : 1;
+    const hk = Math.pow(h, 1.25) * pulse;
+    let r: number;
+    let g: number;
+    let b: number;
+    if (kind === 0) {
+      r = 0.075 + seed * 0.035;
+      g = 0.062 + seed * 0.03;
+      b = 0.082 + seed * 0.03;
+    } else if (kind === 1) {
+      r = 0.27 + seed * 0.12;
+      g = 0.235 + seed * 0.1;
+      b = 0.26 + seed * 0.1;
+    } else {
+      r = 0.17;
+      g = 0.075;
+      b = 0.06;
+    }
+    r += this.fsHot[i * 3] * hk;
+    g += this.fsHot[i * 3 + 1] * hk;
+    b += this.fsHot[i * 3 + 2] * hk;
+    const ic = this.fissures.instanceColor;
+    if (ic) ic.setXYZ(i, r, g, b);
+    // after cooling the cubes sink cleanly into the surface
+    const sinkStart = max - FISSURE_SINK;
+    const s = age > sinkStart ? Math.min(1, (age - sinkStart) / FISSURE_SINK) : 0;
+    const sink = s * s * (3 - 2 * s);
+    const sy = this.fsScl[i * 3 + 1];
+    const k = 1 - sink * 0.2;
+    this.v1.set(
+      this.fsPos[i * 3] - this.fsNrm[i * 3] * sy * 1.15 * sink,
+      this.fsPos[i * 3 + 1] - this.fsNrm[i * 3 + 1] * sy * 1.15 * sink,
+      this.fsPos[i * 3 + 2] - this.fsNrm[i * 3 + 2] * sy * 1.15 * sink
+    );
+    this.q.set(this.fsQ[i * 4], this.fsQ[i * 4 + 1], this.fsQ[i * 4 + 2], this.fsQ[i * 4 + 3]);
+    this.v2.set(this.fsScl[i * 3] * k, sy * k, this.fsScl[i * 3 + 2] * k);
+    this.m4.compose(this.v1, this.q, this.v2);
+    this.fissures.setMatrixAt(i, this.m4);
+  }
+
+  /** One jagged stepped path of fissure cubes: dark trench + raised rubble rim + glowing core. */
+  private fissurePath(
+    cx: number,
+    cy: number,
+    cz: number,
+    tx: number,
+    ty: number,
+    tz: number,
+    bx: number,
+    by: number,
+    bz: number,
+    from: number,
+    to: number,
+    jag: number,
+    style: number,
+    isWorld: boolean,
+    scale: number
+  ): void {
+    const nx = this.fisN.x;
+    const ny = this.fisN.y;
+    const nz = this.fisN.z;
+    const steps = Math.max(2, Math.ceil((to - from) / (0.24 * scale)));
+    const span = to - from;
+    let off = 0;
+    let hrgb: readonly [number, number, number] = isWorld ? FISSURE_HOT_VOID : FISSURE_HOT[style];
+    for (let k = 0; k <= steps; k++) {
+      const u = k / steps;
+      const s = from + span * u;
+      off += (Math.random() - 0.5) * 0.24 * scale;
+      off *= 0.78;
+      const o = Math.max(-jag, Math.min(jag, off));
+      const px = cx + tx * s + bx * o;
+      const py = cy + ty * s + by * o;
+      const pz = cz + tz * s + bz * o;
+      // trench cubes taper toward both ends
+      const taper = 0.55 + 0.45 * Math.sin(Math.PI * Math.min(1, Math.max(0, (s - from) / (span || 1) * 0.9 + 0.05)));
+      const size = (0.16 + Math.random() * 0.12) * scale * taper;
+      this.addFissure(px, py, pz, size * 1.3, size * 0.85, size, 0, 0, 0, 0, 0);
+      if (style === 3) hrgb = k % 2 === 0 ? FISSURE_HOT[3] : FISSURE_HOT_CYAN;
+      // glowing core crack sits inside the trench (tapered: no core at the very tips)
+      if (u > 0.08 && u < 0.92) {
+        const hs = size * 0.62;
+        this.addFissure(px + nx * size * 0.42, py + ny * size * 0.42, pz + nz * size * 0.42, hs * 1.5, hs, hs, 2, hrgb[0], hrgb[1], hrgb[2], 0);
+      }
+      // displaced rubble along the crack edges
+      if (Math.random() < 0.55) {
+        const side = Math.random() < 0.5 ? -1 : 1;
+        const sd = o + side * (0.2 + Math.random() * 0.14) * scale;
+        const rs = (0.07 + Math.random() * 0.07) * scale;
+        this.addFissure(
+          cx + tx * s + bx * sd + nx * rs * 0.4,
+          cy + ty * s + by * sd + ny * rs * 0.4,
+          cz + tz * s + bz * sd + nz * rs * 0.4,
+          rs * 1.2,
+          rs * 0.9,
+          rs,
+          1,
+          hrgb[0],
+          hrgb[1],
+          hrgb[2],
+          Math.random() * 6.28
+        );
+      }
+    }
+  }
+
+  private stampFissure(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    kind: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    charge: number,
+    style: number
+  ): void {
+    const isWorld = kind === AttackKind.WorldSlash;
+    const crater = kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova;
+    const heavy = kind === AttackKind.FlashWave || kind === AttackKind.Slash3 || kind === AttackKind.Uppercut;
+    // surface-projected slash direction
+    const dn = dx * nx + dy * ny + dz * nz;
+    let tx = dx - nx * dn;
+    let ty = dy - ny * dn;
+    let tz = dz - nz * dn;
+    let tl = Math.hypot(tx, ty, tz);
+    if (tl < 0.25) {
+      tx = -nz;
+      ty = 0;
+      tz = nx;
+      tl = Math.hypot(tx, ty, tz);
+      if (tl < 0.2) {
+        tx = 0;
+        ty = nz;
+        tz = -ny;
+        tl = Math.hypot(tx, ty, tz) || 1;
+      }
+    }
+    tx /= tl;
+    ty /= tl;
+    tz /= tl;
+    const bx = ny * tz - nz * ty;
+    const by = nz * tx - nx * tz;
+    const bz = nx * ty - ny * tx;
+    this.fisN.set(nx, ny, nz);
+    this.m4.makeBasis(this.v1.set(tx, ty, tz), this.v2.set(nx, ny, nz), this.v3.set(bx, by, bz));
+    this.fisBase.setFromRotationMatrix(this.m4);
+    const cx = x + nx * 0.004;
+    const cy = y + ny * 0.004;
+    const cz = z + nz * 0.004;
+    const ch = Math.max(0, Math.min(1, charge));
+
+    if (crater || isWorld) {
+      // radial fissures fanning out of the impact
+      const spokes = isWorld ? 9 : kind === AttackKind.FlashNova ? 8 : 7;
+      const len = (isWorld ? 5.2 : 2.7) * (1 + ch * 0.35);
+      const off = Math.random() * 6.28;
+      for (let k = 0; k < spokes; k++) {
+        const a = off + (k / spokes) * Math.PI * 2 + (Math.random() - 0.5) * 0.35;
+        const ca = Math.cos(a);
+        const sa = Math.sin(a);
+        const dirx = tx * ca + bx * sa;
+        const diry = ty * ca + by * sa;
+        const dirz = tz * ca + bz * sa;
+        // second tangent for the lateral jag of this spoke
+        const lx = -(tx * sa) + bx * ca;
+        const ly = -(ty * sa) + by * ca;
+        const lz = -(tz * sa) + bz * ca;
+        this.fissurePath(cx, cy, cz, dirx, diry, dirz, lx, ly, lz, 0.5, len * (0.65 + Math.random() * 0.5), 0.2, style, isWorld, isWorld ? 1.5 : 1);
+      }
+    } else {
+      const L = (heavy ? 3.2 : 2.3) * (1 + ch * 0.6);
+      this.fissurePath(cx, cy, cz, tx, ty, tz, bx, by, bz, -L * 0.5, L * 0.5, 0.2, style, false, 1);
+    }
+  }
+
+  /**
+   * Launch one physical sub-cube chunk (ArenaBuilder 2x2x2 carving / cascade crumble) as tumbling debris.
+   * sx/sy/sz = full size of the sub-cube; hotGlow = molten cut-face cube.
+   */
+  spawnSubCubeDebris(
+    x: number,
+    y: number,
+    z: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    colorHex: number,
+    hotGlow = false
+  ): void {
+    const s = Math.min(0.9, ((sx + sy + sz) / 3) * 0.82);
+    this.col.setHex(colorHex);
+    const tone = 0.62 + Math.random() * 0.5;
+    let r = this.col.r * tone;
+    let g = this.col.g * tone;
+    let b = this.col.b * tone;
+    if (hotGlow) {
+      r = r * 0.45 + 1.1;
+      g = g * 0.45 + 0.4;
+      b = b * 0.4 + 0.06;
+    }
+    this.spawnVoxel(x, y, z, vx, vy, vz, 1.0 + Math.random() * 0.9, s, r, g, b);
+    if (hotGlow) {
+      for (let k = 0; k < 2; k++) {
+        this.spawnVoxel(
+          x + (Math.random() - 0.5) * sx * 0.6,
+          y + (Math.random() - 0.5) * sy * 0.6,
+          z + (Math.random() - 0.5) * sz * 0.6,
+          vx * 0.5 + (Math.random() - 0.5) * 4,
+          vy * 0.6 + Math.random() * 3,
+          vz * 0.5 + (Math.random() - 0.5) * 4,
+          0.3 + Math.random() * 0.25,
+          0.06 + Math.random() * 0.05,
+          2,
+          0.6 + Math.random() * 0.4,
+          0.08
+        );
+      }
     }
   }
 
@@ -1506,28 +2609,38 @@ export class VfxSystem {
         anyMat = true;
         continue;
       }
-      this.vvy[i] -= VOXEL_GRAVITY * dt;
+      const flat = this.vflat[i] === 1;
+      if (flat) {
+        // sakura petal: feather-light fall, sinusoidal flutter sway, slow tumble
+        this.vvy[i] -= VOXEL_GRAVITY * 0.22 * dt;
+        this.vvy[i] *= Math.exp(-1.7 * dt);
+        this.vvx[i] = (this.vvx[i] + Math.sin(this.flameTime * 3.1 + i * 1.7) * 5.5 * dt) * Math.exp(-0.9 * dt);
+        this.vvz[i] = (this.vvz[i] + Math.cos(this.flameTime * 2.7 + i * 2.3) * 5.5 * dt) * Math.exp(-0.9 * dt);
+      } else {
+        this.vvy[i] -= VOXEL_GRAVITY * dt;
+      }
       const x = this.vpx[i] + this.vvx[i] * dt;
       let y = this.vpy[i] + this.vvy[i] * dt;
       const z = this.vpz[i] + this.vvz[i] * dt;
       if (y < 0 && y > -1.5 && Math.abs(x) < ARENA_HALF_EXTENT && Math.abs(z) < ARENA_HALF_EXTENT) {
-        y = 0;
-        this.vvy[i] = -this.vvy[i] * 0.42;
-        this.vvx[i] *= 0.72;
-        this.vvz[i] *= 0.72;
+        y = flat ? 0.02 : 0;
+        this.vvy[i] = flat ? 0 : -this.vvy[i] * 0.42;
+        this.vvx[i] *= flat ? 0.4 : 0.72;
+        this.vvz[i] *= flat ? 0.4 : 0.72;
         if (Math.abs(this.vvy[i]) < 1) this.vvy[i] = 0;
       }
       this.vpx[i] = x;
       this.vpy[i] = y;
       this.vpz[i] = z;
-      this.vrx[i] += dt * (6 + Math.abs(this.vvx[i]) * 0.6);
-      this.vry[i] += dt * (8 + Math.abs(this.vvz[i]) * 0.6);
+      this.vrx[i] += dt * (flat ? 2.1 : 6 + Math.abs(this.vvx[i]) * 0.6);
+      this.vry[i] += dt * (flat ? 1.5 : 8 + Math.abs(this.vvz[i]) * 0.6);
       const f = nl / this.vmax[i];
       const s = this.vscale[i] * (f < 0.35 ? f / 0.35 : 1);
       this.euler.set(this.vrx[i], this.vry[i], 0);
       this.q.setFromEuler(this.euler);
       this.v1.set(x, y, z);
-      this.v2.set(s, s, s);
+      if (flat) this.v2.set(s, s * 0.18, s * 1.35);
+      else this.v2.set(s, s, s);
       this.m4.compose(this.v1, this.q, this.v2);
       vox.setMatrixAt(i, this.m4);
       anyMat = true;

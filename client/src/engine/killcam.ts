@@ -504,7 +504,6 @@ export class KillcamController {
     }
     if (dropVfx > 0) {
       this.vfxHistory.splice(0, dropVfx);
-	  const ciFailTest: number = 'boom';
     }
   }
 }
