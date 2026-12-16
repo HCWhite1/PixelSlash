@@ -87,6 +87,12 @@ export class HudController {
   private readonly hudLayer: HTMLElement;
   private readonly flameVignetteEl: HTMLElement;
   private readonly wsVignetteEl: HTMLElement;
+  private readonly dmgVignetteEl: HTMLElement;
+  private readonly lowHpVignetteEl: HTMLElement;
+  private readonly dmgDirWrapEl: HTMLElement;
+  private readonly hitDmgPopEl: HTMLElement;
+  private readonly killConfirmEl: HTMLElement;
+  private readonly hpDmgPopEl: HTMLElement;
   private readonly streakBannerEl: HTMLElement;
   private readonly streakBannerLabelEl: HTMLElement;
   private readonly streakBannerSubEl: HTMLElement;
@@ -195,11 +201,17 @@ export class HudController {
   private lastNearAirOrb: 'jump' | 'dash' | 'boost' | null = null;
   private lastHpTextKey = '';
   private lastShopKey = '';
+  private lastHitHeavy = false;
   private menuShopOpen = true;
   private settingsShopOpen = true;
   private deathDurationS = RESPAWN_TIME_S;
   private slashAnimTimeout: number | null = null;
   private stylePopTimeout: number | null = null;
+  private dmgFlashTimeout: number | null = null;
+  private dmgDirTimeout: number | null = null;
+  private hpShakeTimeout: number | null = null;
+  private hitPopTimeout: number | null = null;
+  private killBannerTimeout: number | null = null;
   private settingsOpen = false;
   private helpVisible = false;
 
@@ -220,6 +232,12 @@ export class HudController {
     this.hudLayer = this.q('#ps-hud');
     this.flameVignetteEl = this.q('#ps-flame-vignette');
     this.wsVignetteEl = this.q('#ps-ws-vignette');
+    this.dmgVignetteEl = this.q('#ps-dmg-vignette');
+    this.lowHpVignetteEl = this.q('#ps-low-hp-vignette');
+    this.dmgDirWrapEl = this.q('#ps-dmg-dir-wrap');
+    this.hitDmgPopEl = this.q('#ps-hit-dmg-pop');
+    this.killConfirmEl = this.q('#ps-kill-confirm');
+    this.hpDmgPopEl = this.q('#ps-hp-dmg-pop');
     this.streakBannerEl = this.q('#ps-streak-banner');
     this.streakBannerLabelEl = this.q('#ps-streak-banner-label');
     this.streakBannerSubEl = this.q('#ps-streak-banner-sub');
@@ -337,7 +355,15 @@ export class HudController {
     this.deathOverlay.classList.add('ps-hidden');
     this.flameVignetteEl.className = 'ps-flame-vignette';
     this.wsVignetteEl.style.opacity = '0';
+    this.dmgVignetteEl.classList.remove('is-active', 'is-shielded');
+    this.lowHpVignetteEl.classList.remove('is-active');
+    this.dmgDirWrapEl.classList.remove('is-active');
+    this.hitDmgPopEl.classList.remove('is-active', 'is-heavy', 'is-kill');
+    this.killConfirmEl.classList.remove('is-active');
+    this.hpDmgPopEl.classList.remove('is-active');
+    this.hpBoxEl.classList.remove('is-hit');
     this.lastFlameLevel = -1;
+    this.lastHitHeavy = false;
     this.streakBannerEl.classList.remove('is-visible');
     this.hideSettings();
   }
@@ -516,6 +542,79 @@ export class HudController {
     }, 130);
   }
 
+  public triggerDamageTaken(damage: number, relAngleDeg: number | null, shielded: boolean): void {
+    const dmg = Math.max(1, Math.round(damage));
+
+    this.dmgVignetteEl.classList.remove('is-active', 'is-shielded');
+    void this.dmgVignetteEl.offsetWidth;
+    this.dmgVignetteEl.classList.add('is-active');
+    if (shielded) this.dmgVignetteEl.classList.add('is-shielded');
+    if (this.dmgFlashTimeout !== null) window.clearTimeout(this.dmgFlashTimeout);
+    this.dmgFlashTimeout = window.setTimeout(() => {
+      this.dmgVignetteEl.classList.remove('is-active', 'is-shielded');
+      this.dmgFlashTimeout = null;
+    }, 360);
+
+    if (relAngleDeg !== null && Number.isFinite(relAngleDeg)) {
+      this.dmgDirWrapEl.style.transform = `translate(-50%, -50%) rotate(${relAngleDeg.toFixed(1)}deg)`;
+      this.dmgDirWrapEl.classList.remove('is-active');
+      void this.dmgDirWrapEl.offsetWidth;
+      this.dmgDirWrapEl.classList.add('is-active');
+      if (this.dmgDirTimeout !== null) window.clearTimeout(this.dmgDirTimeout);
+      this.dmgDirTimeout = window.setTimeout(() => {
+        this.dmgDirWrapEl.classList.remove('is-active');
+        this.dmgDirTimeout = null;
+      }, 650);
+    }
+
+    this.hpDmgPopEl.textContent = `-${dmg}`;
+    this.hpDmgPopEl.classList.remove('is-active');
+    void this.hpDmgPopEl.offsetWidth;
+    this.hpDmgPopEl.classList.add('is-active');
+
+    this.hpBoxEl.classList.remove('is-hit');
+    void this.hpBoxEl.offsetWidth;
+    this.hpBoxEl.classList.add('is-hit');
+    if (this.hpShakeTimeout !== null) window.clearTimeout(this.hpShakeTimeout);
+    this.hpShakeTimeout = window.setTimeout(() => {
+      this.hpBoxEl.classList.remove('is-hit');
+      this.hpDmgPopEl.classList.remove('is-active');
+      this.hpShakeTimeout = null;
+    }, 450);
+  }
+
+  public triggerHitConfirm(damage: number, killed: boolean, victimName?: string): void {
+    const dmg = Math.max(1, Math.round(damage));
+    const heavy = !killed && dmg >= 50;
+    this.lastHitHeavy = heavy;
+
+    this.hitDmgPopEl.textContent = killed ? `☠ -${dmg}` : heavy ? `-${dmg}!` : `-${dmg}`;
+    this.hitDmgPopEl.classList.remove('is-active', 'is-heavy', 'is-kill');
+    void this.hitDmgPopEl.offsetWidth;
+    this.hitDmgPopEl.classList.add('is-active');
+    if (heavy) this.hitDmgPopEl.classList.add('is-heavy');
+    if (killed) this.hitDmgPopEl.classList.add('is-kill');
+
+    if (this.hitPopTimeout !== null) window.clearTimeout(this.hitPopTimeout);
+    this.hitPopTimeout = window.setTimeout(() => {
+      this.hitDmgPopEl.classList.remove('is-active', 'is-heavy', 'is-kill');
+      this.hitPopTimeout = null;
+    }, killed ? 650 : 480);
+
+    if (killed) {
+      const safeName = victimName ? victimName.toUpperCase() : 'RUNNER';
+      this.killConfirmEl.textContent = `☠ ELIMINATED ${safeName}  +1 PT`;
+      this.killConfirmEl.classList.remove('is-active');
+      void this.killConfirmEl.offsetWidth;
+      this.killConfirmEl.classList.add('is-active');
+      if (this.killBannerTimeout !== null) window.clearTimeout(this.killBannerTimeout);
+      this.killBannerTimeout = window.setTimeout(() => {
+        this.killConfirmEl.classList.remove('is-active');
+        this.killBannerTimeout = null;
+      }, 1450);
+    }
+  }
+
   public update(state: HudState, nowMs: number): void {
     const killcamActive = Boolean(state.killcam && state.killcam.active);
 
@@ -662,7 +761,9 @@ export class HudController {
 
     // 2. Hitmarker
     const showHm = state.hitmarkerTimer > 0;
+    if (!showHm) this.lastHitHeavy = false;
     this.hitmarkerEl.classList.toggle('is-active', showHm && !state.hitmarkerKill);
+    this.hitmarkerEl.classList.toggle('is-heavy', showHm && !state.hitmarkerKill && this.lastHitHeavy);
     this.hitmarkerEl.classList.toggle('is-kill', showHm && state.hitmarkerKill);
 
     // 3. Speedometer, Movement State Pills & Active Killstreak Tier Badge
@@ -719,6 +820,7 @@ export class HudController {
     this.shieldFillEl.style.width = `${shieldPct.toFixed(1)}%`;
     this.hpBoxEl.classList.toggle('is-shielded', shieldHp > 0);
     this.hpBoxEl.classList.toggle('is-low-hp', rawHp > 0 && rawHp <= 30);
+    this.lowHpVignetteEl.classList.toggle('is-active', !state.dead && !killcamActive && rawHp > 0 && rawHp <= 30);
 
     const clampedMaxDashes = Math.max(1, Math.min(MAX_DASH_PIPS, state.maxDashes));
     if (clampedMaxDashes !== this.lastMaxDashes) {
@@ -937,6 +1039,8 @@ export class HudController {
       <div class="ps-scanlines"></div>
       <div id="ps-flame-vignette" class="ps-flame-vignette"></div>
       <div id="ps-ws-vignette" class="ps-ws-vignette"></div>
+      <div id="ps-dmg-vignette" class="ps-dmg-vignette"></div>
+      <div id="ps-low-hp-vignette" class="ps-low-hp-vignette"></div>
 
       <!-- TOP-CENTER KILLSTREAK TIER-UP BANNER -->
       <div id="ps-streak-banner" class="ps-streak-banner">
@@ -1053,9 +1157,14 @@ export class HudController {
             <span class="ps-hm-line ps-hm-3"></span>
             <span class="ps-hm-line ps-hm-4"></span>
           </div>
+          <div id="ps-dmg-dir-wrap" class="ps-dmg-dir-wrap">
+            <div class="ps-dmg-dir-arc"></div>
+          </div>
+          <div id="ps-hit-dmg-pop" class="ps-hit-dmg-pop"></div>
         </div>
         <div id="ps-air-orb-prompt" class="ps-air-orb-prompt ps-hidden"></div>
         <div id="ps-ws-reticle-cue" class="ps-ws-reticle-cue ps-hidden"></div>
+        <div id="ps-kill-confirm" class="ps-kill-confirm"></div>
 
         <!-- Bottom-Left Vitals, Killstreak Tier & Speed -->
         <div class="ps-bottom-left">
@@ -1072,6 +1181,7 @@ export class HudController {
           <div id="ps-hp-box" class="ps-panel-box">
             <div class="ps-hp-header">
               <span>INTEGRITY</span>
+              <span id="ps-hp-dmg-pop" class="ps-hp-dmg-pop"></span>
               <span id="ps-hp-val">100/100</span>
             </div>
             <div class="ps-hp-track">

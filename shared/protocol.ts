@@ -18,6 +18,7 @@ export const MSG_DESTRUCTIBLES_FULL = 0x18;
 export const MSG_PONG = 0x19;
 export const MSG_PICKUPS_FULL = 0x1a;
 export const MSG_PICKUP_UPDATE = 0x1b;
+export const MSG_BLOCKS_BATCH = 0x1c;
 
 export const SNAPSHOT_HEADER_BYTES = 7;
 export const SNAPSHOT_ENTRY_BYTES = 24;
@@ -632,4 +633,41 @@ export function decodePickupsFull(buf: Uint8Array): PickupsFullMsg | null {
     states[i] = buf[3 + i] !== 0;
   }
   return { states };
+}
+
+export function encodeBlocksBatch(updates: readonly BlockUpdateMsg[]): Uint8Array {
+  const count = Math.min(updates.length, 65535);
+  const buf = new Uint8Array(3 + count * 5);
+  const dv = new DataView(buf.buffer);
+  buf[0] = MSG_BLOCKS_BATCH;
+  dv.setUint16(1, count, true);
+  let off = 3;
+  for (let i = 0; i < count; i++) {
+    const u = updates[i];
+    dv.setUint16(off, u.blockId & 0xffff, true);
+    buf[off + 2] = Math.max(0, Math.min(255, Math.round(u.hp)));
+    buf[off + 3] = u.broken ? 1 : 0;
+    buf[off + 4] = Math.max(0, Math.min(255, Math.round(u.regenPct * 255)));
+    off += 5;
+  }
+  return buf;
+}
+
+export function decodeBlocksBatch(buf: Uint8Array): BlockUpdateMsg[] | null {
+  if (buf.byteLength < 3 || buf[0] !== MSG_BLOCKS_BATCH) return null;
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const count = dv.getUint16(1, true);
+  if (buf.byteLength < 3 + count * 5) return null;
+  const out: BlockUpdateMsg[] = new Array(count);
+  let off = 3;
+  for (let i = 0; i < count; i++) {
+    out[i] = {
+      blockId: dv.getUint16(off, true),
+      hp: buf[off + 2],
+      broken: buf[off + 3] !== 0,
+      regenPct: buf[off + 4] / 255,
+    };
+    off += 5;
+  }
+  return out;
 }

@@ -1,6 +1,7 @@
 import { CURSOR_COLORS, SERVER_TICK_MS } from '../../../shared/constants.js';
 import {
   MSG_ATTACK_FX,
+  MSG_BLOCKS_BATCH,
   MSG_BLOCK_UPDATE,
   MSG_DESTRUCTIBLES_FULL,
   MSG_HIT,
@@ -14,6 +15,7 @@ import {
   MSG_WELCOME,
   decodeAttackFx,
   decodeBlockUpdate,
+  decodeBlocksBatch,
   decodeDestructiblesFull,
   decodeHit,
   decodeKill,
@@ -58,6 +60,7 @@ export interface NetClientCallbacks {
   onWelcome?: (msg: WelcomeMsg) => void;
   onDestructiblesFull?: (msg: DestructiblesFullMsg) => void;
   onBlockUpdate?: (msg: BlockUpdateMsg) => void;
+  onBlocksBatch?: (updates: BlockUpdateMsg[]) => void;
   onPickupsFull?: (msg: PickupsFullMsg) => void;
   onPickupUpdate?: (msg: PickupUpdateMsg) => void;
   onAttackFx?: (msg: AttackFxMsg) => void;
@@ -644,6 +647,18 @@ export class NetClient {
         const msg = decodeBlockUpdate(buf);
         if (!msg) return;
         this.callbacks.onBlockUpdate?.(msg);
+        break;
+      }
+      case MSG_BLOCKS_BATCH: {
+        const updates = decodeBlocksBatch(buf);
+        if (!updates) return;
+        if (this.callbacks.onBlocksBatch) {
+          this.callbacks.onBlocksBatch(updates);
+        } else if (this.callbacks.onBlockUpdate) {
+          for (let i = 0; i < updates.length; i++) {
+            this.callbacks.onBlockUpdate(updates[i]);
+          }
+        }
         break;
       }
       case MSG_DESTRUCTIBLES_FULL: {

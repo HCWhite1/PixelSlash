@@ -1,7 +1,7 @@
 import './ui/styles.css';
 
 import { getArenaData, raycastArenaSurface, type AirOrbKind } from '../../shared/arena.js';
-import { ATTACK_SPECS, evaluateDestructibleHits, evaluateWorldSlashCorridor } from '../../shared/combat.js';
+import { ATTACK_SPECS, computeBlockDamage, evaluateDestructibleHits } from '../../shared/combat.js';
 import {
   AttackKind,
   CORE_EXPLOSION_RADIUS,
@@ -360,6 +360,7 @@ class PixelSlashApp {
       onWelcome: (msg) => this.handleWelcome(msg),
       onDestructiblesFull: (msg) => this.handleDestructiblesFull(msg),
       onBlockUpdate: (msg) => this.handleBlockUpdate(msg),
+      onBlocksBatch: (updates) => this.handleBlocksBatch(updates),
       onPickupsFull: (msg) => this.handlePickupsFull(msg),
       onPickupUpdate: (msg) => this.handlePickupUpdate(msg),
       onAttackFx: (msg) => this.handleRemoteAttackFx(msg),
@@ -578,6 +579,68 @@ class PixelSlashApp {
     this.renderer.syncAllDestructibles(msg.states);
   }
 
+  private handleBlocksBatch(updates: BlockUpdateMsg[]): void {
+    const breakIds: number[] = [];
+    const damageInfos: { id: number; ratio: number; dist: number }[] = [];
+    let bestBreakDist = Infinity;
+    let bestBreakCore = false;
+    let bestDamageDist = Infinity;
+
+    for (let i = 0; i < updates.length; i++) {
+      const msg = updates[i];
+      const id = msg.blockId;
+      if (id < 0 || id >= this.arena.destructibles.length) continue;
+      const def = this.arena.destructibles[id];
+      const wasBroken = this.brokenMask[id] !== 0;
+      const prevHp = this.blockHps[id];
+
+      this.blockHps[id] = msg.hp;
+      this.brokenMask[id] = msg.broken ? 1 : 0;
+      this.renderer.updateDestructible(id, msg.hp, def.maxHp, msg.broken, msg.regenPct);
+
+      const dist = Math.hypot(
+        def.x - this.motion.pos.x,
+        def.y - this.motion.pos.y,
+        def.z - this.motion.pos.z
+      );
+
+      if (!wasBroken && msg.broken) {
+        breakIds.push(id);
+        if (dist < bestBreakDist || def.kind === 'core') {
+          bestBreakDist = Math.min(bestBreakDist, dist);
+          if (def.kind === 'core' && dist <= 34) bestBreakCore = true;
+        }
+      } else if (!msg.broken && msg.hp < prevHp) {
+        const hpRatio = def.maxHp > 0 ? Math.max(0, Math.min(1, msg.hp / def.maxHp)) : 0;
+        damageInfos.push({ id, ratio: hpRatio, dist });
+        if (dist < bestDamageDist) bestDamageDist = dist;
+      }
+    }
+
+    const lightweight = breakIds.length > 12;
+    const breakStep = breakIds.length > 100 ? Math.ceil(breakIds.length / 100) : 1;
+    for (let i = 0; i < breakIds.length; i += breakStep) {
+      const id = breakIds[i];
+      const isCore = this.arena.destructibles[id].kind === 'core';
+      this.renderer.spawnBlockBreakVfx(id, isCore, lightweight);
+    }
+
+    const dmgStep = damageInfos.length > 24 ? Math.ceil(damageInfos.length / 24) : 1;
+    for (let i = 0; i < damageInfos.length; i += dmgStep) {
+      const info = damageInfos[i];
+      this.renderer.spawnBlockDamageVfx(info.id, info.ratio);
+    }
+
+    if (breakIds.length > 0 && bestBreakDist <= 34) {
+      this.audio.playBlockBreak(bestBreakCore);
+      if (bestBreakCore && bestBreakDist <= 16) {
+        this.renderer.triggerScreenShake(0.45 * (1 - bestBreakDist / 18));
+      }
+    } else if (damageInfos.length > 0 && bestDamageDist <= 34) {
+      this.audio.playBlockHit();
+    }
+  }
+
   private handleBlockUpdate(msg: BlockUpdateMsg): void {
     const id = msg.blockId;
     if (id < 0 || id >= this.arena.destructibles.length) return;
@@ -671,10 +734,35 @@ class PixelSlashApp {
         this.motion.sliding = false;
       }
 
+      const prevHp = this.localHp;
+      const wasShielded = prevHp > MAX_HP;
       this.localHp = msg.newHp;
+
+      let relAngleDeg: number | null = null;
+      const attackerPos = msg.attackerId > 0 ? this.net.getActorPosition(msg.attackerId) : null;
+      let toAtkX = 0;
+      let toAtkZ = 0;
+      if (attackerPos) {
+        toAtkX = attackerPos.x - this.motion.pos.x;
+        toAtkZ = attackerPos.z - this.motion.pos.z;
+      } else if (Math.hypot(msg.kvx, msg.kvz) > 0.1) {
+        toAtkX = -msg.kvx;
+        toAtkZ = -msg.kvz;
+      }
+      if (toAtkX * toAtkX + toAtkZ * toAtkZ > 0.01) {
+        const fwdX = -Math.sin(this.motion.yaw);
+        const fwdZ = -Math.cos(this.motion.yaw);
+        const rightX = Math.cos(this.motion.yaw);
+        const rightZ = -Math.sin(this.motion.yaw);
+        const fwdDot = toAtkX * fwdX + toAtkZ * fwdZ;
+        const rightDot = toAtkX * rightX + toAtkZ * rightZ;
+        relAngleDeg = (Math.atan2(rightDot, fwdDot) * 180) / Math.PI;
+      }
+
       this.renderer.triggerDamageFlash();
-      this.renderer.triggerScreenShake(0.3 + Math.min(0.42, msg.damage / 95));
-      this.audio.playDamaged();
+      this.renderer.triggerScreenShake(0.32 + Math.min(0.48, msg.damage / 80));
+      this.audio.playDamaged(msg.damage, wasShielded);
+      this.hud.triggerDamageTaken(msg.damage, relAngleDeg, wasShielded);
 
       if (msg.killed && !this.motion.dead) {
         const attacker = this.net.getRosterEntry(msg.attackerId);
@@ -689,9 +777,11 @@ class PixelSlashApp {
       }
     } else if (msg.attackerId === selfId) {
       // Confirmed hit by local player!
-      this.hitmarkerTimer = msg.killed ? 0.36 : 0.2;
+      this.hitmarkerTimer = msg.killed ? 0.45 : 0.24;
       this.hitmarkerKill = msg.killed;
-      this.audio.playHit(msg.killed);
+      const victimMeta = this.net.getRosterEntry(msg.targetId);
+      this.hud.triggerHitConfirm(msg.damage, msg.killed, victimMeta?.name);
+      this.audio.playHit(msg.killed, msg.damage);
 
       const victimPos = this.net.getActorPosition(msg.targetId);
       if (victimPos) {
@@ -700,7 +790,8 @@ class PixelSlashApp {
           victimPos.y + 1.0,
           victimPos.z,
           this.getLocalColorHex(),
-          msg.killed
+          msg.killed,
+          msg.damage
         );
       }
 
@@ -1026,9 +1117,9 @@ class PixelSlashApp {
       let hitAny = false;
       const origin = { x: ox, y: oy + 0.35, z: oz };
 
-      // Downward ground scar directly beneath slam/nova
+      // Downward ground debris directly beneath slam/nova (static floor/ramp only; destructible blocks handle their own 3D break VFX)
       const downHit = raycastArenaSurface(origin, { x: 0, y: -1, z: 0 }, 3.5, this.brokenMask);
-      if (downHit) {
+      if (downHit && downHit.destructibleId === -1) {
         hitAny = true;
         this.renderer.spawnSurfaceScarVfx(
           downHit.x,
@@ -1043,11 +1134,11 @@ class PixelSlashApp {
         );
       }
 
-      // Outward cardinal wall/pillar scars within blast radius
+      // Outward cardinal wall/pillar debris within blast radius (static walls/ramps only)
       const radialReach = kind === AttackKind.FlashSlam ? 5.2 + charge * 2.0 : 4.8;
       for (let i = 0; i < CARDINAL_RAYS.length; i++) {
         const wallHit = raycastArenaSurface(origin, CARDINAL_RAYS[i], radialReach, this.brokenMask);
-        if (wallHit) {
+        if (wallHit && wallHit.destructibleId === -1) {
           hitAny = true;
           this.renderer.spawnSurfaceScarVfx(
             wallHit.x,
@@ -1081,7 +1172,7 @@ class PixelSlashApp {
       reach,
       this.brokenMask
     );
-    if (!hit) return;
+    if (!hit || hit.destructibleId !== -1) return;
 
     this.renderer.spawnSurfaceScarVfx(
       hit.x,
@@ -1185,46 +1276,20 @@ class PixelSlashApp {
     speed: number,
     nowMs: number
   ): void {
-    let hits: number[];
-    if (kind === AttackKind.WorldSlash) {
-      const wsSpec = ATTACK_SPECS[AttackKind.WorldSlash];
-      hits = [];
-      for (let i = 0; i < this.arena.destructibles.length; i++) {
-        if (this.brokenMask[i]) continue;
-        const d = this.arena.destructibles[i];
-        const boxRadius = Math.max(d.hx, d.hy, d.hz);
-        if (
-          evaluateWorldSlashCorridor(
-            origin,
-            dir,
-            wsSpec.range,
-            wsSpec.radius,
-            { x: d.x, y: d.y - d.hy, z: d.z },
-            boxRadius,
-            d.hy * 2
-          )
-        ) {
-          hits.push(d.id);
-        }
-      }
-    } else {
-      hits = evaluateDestructibleHits(kind, origin, dir, charge, speed, this.arena, this.brokenMask);
-    }
+    const hits = evaluateDestructibleHits(kind, origin, dir, charge, speed, this.arena, this.brokenMask);
     if (hits.length === 0) return;
 
-    const spec = ATTACK_SPECS[kind];
-    let dmg = spec.blockDamage;
-    if (kind === AttackKind.FlashWave) {
-      dmg *= 1 + charge * 1.1;
-    } else if (kind === AttackKind.FlashSlam) {
-      dmg *= 1 + charge * 0.75;
-    }
+    const streakTier = getKillstreakTier(this.localStreak);
+    const dmg = computeBlockDamage(kind, charge, streakTier.damageMult);
 
     const coresToDetonate: number[] = [];
+    const brokenIds: number[] = [];
+    const damagedInfos: { id: number; ratio: number }[] = [];
+
     for (let i = 0; i < hits.length; i++) {
       const id = hits[i];
       if (this.brokenMask[id]) continue;
-      this.damageOfflineBlock(id, dmg, nowMs, coresToDetonate);
+      this.damageOfflineBlock(id, dmg, nowMs, coresToDetonate, brokenIds, damagedInfos);
     }
 
     // Chain-explode energy cores locally
@@ -1238,9 +1303,31 @@ class PixelSlashApp {
         const d = this.arena.destructibles[i];
         const dist = Math.hypot(d.x - core.x, d.y - core.y, d.z - core.z);
         if (dist <= CORE_EXPLOSION_RADIUS) {
-          this.damageOfflineBlock(i, 80, nowMs, coresToDetonate);
+          this.damageOfflineBlock(i, 80, nowMs, coresToDetonate, brokenIds, damagedInfos);
         }
       }
+    }
+
+    const lightweight = brokenIds.length > 12;
+    const breakStep = brokenIds.length > 100 ? Math.ceil(brokenIds.length / 100) : 1;
+    let anyCore = false;
+    for (let i = 0; i < brokenIds.length; i += breakStep) {
+      const id = brokenIds[i];
+      const isCore = this.arena.destructibles[id].kind === 'core';
+      if (isCore) anyCore = true;
+      this.renderer.spawnBlockBreakVfx(id, isCore, lightweight);
+    }
+
+    const dmgStep = damagedInfos.length > 24 ? Math.ceil(damagedInfos.length / 24) : 1;
+    for (let i = 0; i < damagedInfos.length; i += dmgStep) {
+      const info = damagedInfos[i];
+      this.renderer.spawnBlockDamageVfx(info.id, info.ratio);
+    }
+
+    if (brokenIds.length > 0) {
+      this.audio.playBlockBreak(anyCore);
+    } else if (damagedInfos.length > 0) {
+      this.audio.playBlockHit();
     }
   }
 
@@ -1248,7 +1335,9 @@ class PixelSlashApp {
     id: number,
     dmg: number,
     nowMs: number,
-    coresToDetonate: number[]
+    coresToDetonate: number[],
+    brokenIds: number[],
+    damagedInfos: { id: number; ratio: number }[]
   ): void {
     const def = this.arena.destructibles[id];
     const nextHp = Math.max(0, this.blockHps[id] - dmg);
@@ -1259,8 +1348,7 @@ class PixelSlashApp {
       this.blockRegenAtMs[id] = nowMs + DESTRUCTIBLE_REGEN_MS;
       const isCore = def.kind === 'core';
       this.renderer.updateDestructible(id, 0, def.maxHp, true, 0);
-      this.renderer.spawnBlockBreakVfx(id, isCore);
-      this.audio.playBlockBreak(isCore);
+      brokenIds.push(id);
       this.addFlow(isCore ? 18 : 6);
       this.addStyle(isCore ? 120 : 30);
       if (isCore) {
@@ -1268,8 +1356,7 @@ class PixelSlashApp {
       }
     } else {
       this.renderer.updateDestructible(id, nextHp, def.maxHp, false, 0);
-      this.renderer.spawnBlockDamageVfx(id, def.maxHp > 0 ? nextHp / def.maxHp : 0);
-      this.audio.playBlockHit();
+      damagedInfos.push({ id, ratio: def.maxHp > 0 ? nextHp / def.maxHp : 0 });
     }
   }
 
@@ -1826,8 +1913,9 @@ class PixelSlashApp {
 
     if (ev.airOrbTriggered) {
       const kind = ev.airOrbTriggered;
+      const orbColor = kind === 'jump' ? 0xffe600 : kind === 'dash' ? 0x00f5ff : 0xff2a85;
       this.audio.playAirOrb(kind);
-      this.renderer.spawnJumpPadVfx(this.motion.pos.x, this.motion.pos.y + 0.5, this.motion.pos.z);
+      this.renderer.spawnOrbBurstVfx(this.motion.pos.x, this.motion.pos.y + 0.8, this.motion.pos.z, orbColor);
       this.renderer.triggerScreenShake(kind === 'boost' ? 0.22 : 0.14);
       if (kind === 'jump') {
         this.addFlow(12);

@@ -5,7 +5,7 @@ import {
 } from './constants.js';
 
 export type SolidKind = 'floor' | 'wall' | 'wallrun' | 'platform' | 'pillar' | 'rail';
-export type DestructibleKind = 'crate' | 'glass' | 'pillar' | 'bridge' | 'core';
+export type DestructibleKind = 'crate' | 'glass' | 'pillar' | 'bridge' | 'core' | 'wall';
 export type AirOrbKind = 'jump' | 'dash' | 'boost';
 
 export interface SolidBox {
@@ -92,6 +92,12 @@ export interface ArenaData {
   readonly spawns: readonly SpawnPoint[];
   readonly pickups: readonly PickupSpawn[];
   readonly airOrbs: readonly AirOrb[];
+  readonly gridMin: number;
+  readonly gridCellSize: number;
+  readonly gridDim: number;
+  readonly gridCellStart: Int32Array;
+  readonly gridIndices: Int32Array;
+  readonly adjNeighbors: Int32Array;
 }
 
 export interface Vec3Like {
@@ -219,14 +225,16 @@ function buildArenaData(): ArenaData {
     hx: number,
     hy: number,
     hz: number,
-    kind: DestructibleKind
+    kind: DestructibleKind,
+    customColor?: number
   ) => {
     const hpMap: Record<DestructibleKind, number> = {
-      crate: 40,
-      glass: 25,
-      pillar: 70,
-      bridge: 55,
-      core: 30,
+      crate: 30,
+      glass: 20,
+      pillar: 65,
+      bridge: 45,
+      core: 25,
+      wall: 55,
     };
     const colorMap: Record<DestructibleKind, number> = {
       crate: 0xffb800,
@@ -234,6 +242,7 @@ function buildArenaData(): ArenaData {
       pillar: 0xa855f7,
       bridge: 0x3b82f6,
       core: 0xff2a85,
+      wall: 0x1e2b4d,
     };
     destructibles.push({
       id: dId++,
@@ -245,8 +254,80 @@ function buildArenaData(): ArenaData {
       hz,
       maxHp: hpMap[kind],
       kind,
-      color: colorMap[kind],
+      color: customColor ?? colorMap[kind],
     });
+  };
+
+  const overlapsAnyRamp = (x: number, y: number, z: number, hx: number, hy: number, hz: number): boolean => {
+    const hPad = 0.3;
+    for (let i = 0; i < ramps.length; i++) {
+      const r = ramps[i];
+      if (
+        Math.abs(x - r.x) < hx + r.hx + hPad &&
+        Math.abs(z - r.z) < hz + r.hz + hPad &&
+        y - hy < r.highY + 0.35 &&
+        y + hy > r.lowY - 0.1
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const overlapsAnyDestructible = (x: number, y: number, z: number, hx: number, hy: number, hz: number): boolean => {
+    for (let i = 0; i < destructibles.length; i++) {
+      const d = destructibles[i];
+      if (
+        Math.abs(x - d.x) < hx + d.hx - 0.05 &&
+        Math.abs(y - d.y) < hy + d.hy - 0.05 &&
+        Math.abs(z - d.z) < hz + d.hz - 0.05
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const addVoxelVolume = (
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+    cubeSize: number,
+    kind: DestructibleKind,
+    customColor?: number
+  ) => {
+    const x0 = Math.min(minX, maxX);
+    const x1 = Math.max(minX, maxX);
+    const y0 = Math.min(minY, maxY);
+    const y1 = Math.max(minY, maxY);
+    const z0 = Math.min(minZ, maxZ);
+    const z1 = Math.max(minZ, maxZ);
+
+    const nx = Math.max(1, Math.round((x1 - x0) / cubeSize));
+    const ny = Math.max(1, Math.round((y1 - y0) / cubeSize));
+    const nz = Math.max(1, Math.round((z1 - z0) / cubeSize));
+    const sx = (x1 - x0) / nx;
+    const sy = (y1 - y0) / ny;
+    const sz = (z1 - z0) / nz;
+    const hx = sx * 0.5;
+    const hy = sy * 0.5;
+    const hz = sz * 0.5;
+
+    for (let iy = 0; iy < ny; iy++) {
+      const cy = y0 + (iy + 0.5) * sy;
+      for (let ix = 0; ix < nx; ix++) {
+        const cx = x0 + (ix + 0.5) * sx;
+        for (let iz = 0; iz < nz; iz++) {
+          const cz = z0 + (iz + 0.5) * sz;
+          if (overlapsAnyRamp(cx, cy, cz, hx, hy, hz)) continue;
+          if (overlapsAnyDestructible(cx, cy, cz, hx, hy, hz)) continue;
+          addDestructible(cx, cy, cz, hx, hy, hz, kind, customColor);
+        }
+      }
+    }
   };
 
   // 1. Main Rooftop Floor (y = 0 top)
@@ -258,20 +339,7 @@ function buildArenaData(): ArenaData {
   addBoxMinMax(-62, -3.5, -32, -57.5, -2.2, 32, 'platform', 0x00f5ff);
   addBoxMinMax(57.5, -3.5, -32, 62, -2.2, 32, 'platform', 0x00f5ff);
 
-  // 2. Low perimeter safety rails with generous gaps for knockback kills & sky-dives
-  const railSegments: [number, number, number, number][] = [
-    [-56, -57.6, -24, -56.6],
-    [24, -57.6, 56, -56.6],
-    [-56, 56.6, -24, 57.6],
-    [24, 56.6, 56, 57.6],
-    [-57.6, -56, -56.6, -24],
-    [-57.6, 24, -56.6, 56],
-    [56.6, -56, 57.6, -24],
-    [56.6, 24, 57.6, 56],
-  ];
-  for (const [x1, z1, x2, z2] of railSegments) {
-    addBoxMinMax(x1, 0, z1, x2, 1.3, z2, 'rail', 0xff2a85);
-  }
+  // 2. Perimeter guardrails moved below into carvable 'wall' voxel cubes!
 
   // 3. Central Cyber Plaza Dais (y = 0..1.6) + 4 inward skatepark ramps
   addBoxMinMax(-9, 0, -9, 9, 1.6, 9, 'platform', 0x00f5ff);
@@ -296,25 +364,13 @@ function buildArenaData(): ArenaData {
   addRamp(-5, -48, 5, -40, 0, 4.2, 0, 1, 0xffb800);
   addRamp(-5, 40, 5, 48, 0, 4.2, 0, -1, 0xffb800);
 
-  // 5. Wallrun Neon Billboards (long vertical panels for chaining wallruns across the arena!)
-  // Inner cardinal wallrun channels
-  addBoxMinMax(-21.5, 1.0, -28, -20.1, 8.5, -12, 'wallrun', 0x00f5ff);
-  addBoxMinMax(20.1, 1.0, -28, 21.5, 8.5, -12, 'wallrun', 0xff2a85);
-  addBoxMinMax(-21.5, 1.0, 12, -20.1, 8.5, 28, 'wallrun', 0xff2a85);
-  addBoxMinMax(20.1, 1.0, 12, 21.5, 8.5, 28, 'wallrun', 0x00f5ff);
-
-  addBoxMinMax(-28, 1.0, -21.5, -12, 8.5, -20.1, 'wallrun', 0xa855f7);
-  addBoxMinMax(12, 1.0, -21.5, 28, 8.5, -20.1, 'wallrun', 0x39ff14);
-  addBoxMinMax(-28, 1.0, 20.1, -12, 8.5, 21.5, 'wallrun', 0x39ff14);
-  addBoxMinMax(12, 1.0, 20.1, 28, 8.5, 21.5, 'wallrun', 0xa855f7);
-
-  // Outer perimeter giant holographic billboards (soaring sky wallruns!)
+  // 5. Outer Perimeter Giant Holographic Billboards (soaring sky wallruns; inner walls are carvable voxel cubes!)
   addBoxMinMax(-22, 1.5, -55.5, 22, 13.5, -53.8, 'wallrun', 0x00f5ff);
   addBoxMinMax(-22, 1.5, 53.8, 22, 13.5, 55.5, 'wallrun', 0xff2a85);
   addBoxMinMax(-55.5, 1.5, -22, -53.8, 13.5, 22, 'wallrun', 0xa855f7);
   addBoxMinMax(53.8, 1.5, -22, 55.5, 13.5, 22, 'wallrun', 0x39ff14);
 
-  // 6. 4 Corner Rooftop Towers (multi-tier decks at y=6.5 and y=13, plus structural pillars)
+  // 6. 4 Corner Rooftop Towers (multi-tier structural decks; pillars & central column are carvable voxel cubes!)
   const corners: [number, number, number][] = [
     [-38, -38, 0x00f5ff],
     [38, -38, 0xff2a85],
@@ -326,14 +382,6 @@ function buildArenaData(): ArenaData {
     addBoxMinMax(cx - 10, 5.6, cz - 10, cx + 10, 6.5, cz + 10, 'platform', col);
     // Upper tower deck (y = 12.2..13.0)
     addBoxMinMax(cx - 5.5, 12.2, cz - 5.5, cx + 5.5, 13.0, cz + 5.5, 'platform', col);
-    // 4 Corner support pillars holding up decks
-    for (const ox of [-8.5, 8.5]) {
-      for (const oz of [-8.5, 8.5]) {
-        addBoxMinMax(cx + ox - 0.9, 0, cz + oz - 0.9, cx + ox + 0.9, 5.6, cz + oz + 0.9, 'pillar', col);
-      }
-    }
-    // Central tower column up to top deck
-    addBoxMinMax(cx - 1.5, 6.5, cz - 1.5, cx + 1.5, 12.2, cz + 1.5, 'wall', col);
 
     // Ramp leading up from outer flank toward corner mid-deck
     const signX = cx < 0 ? 1 : -1;
@@ -365,7 +413,7 @@ function buildArenaData(): ArenaData {
     addPad(cx + signX * 5.5, 0, cz + signZ * 12.5, 2.2, 22, 9);
   }
 
-  // 4 Mid-Ring Cardinal Overlook Decks (y = 6.5)
+  // 4 Mid-Ring Cardinal Overlook Decks (y = 6.5; support legs are carvable voxel pillars!)
   const midDecks: [number, number, number, number, number][] = [
     [0, -34, 7.5, 4.5, 0x00f5ff],
     [0, 34, 7.5, 4.5, 0xff2a85],
@@ -374,9 +422,6 @@ function buildArenaData(): ArenaData {
   ];
   for (const [mx, mz, mhx, mhz, col] of midDecks) {
     addBox(mx, 6.1, mz, mhx, 0.45, mhz, 'platform', col);
-    // 2 support legs
-    addBox(mx - mhx * 0.7, 2.8, mz - mhz * 0.7, 0.75, 2.8, 0.75, 'pillar', col);
-    addBox(mx + mhx * 0.7, 2.8, mz + mhz * 0.7, 0.75, 2.8, 0.75, 'pillar', col);
   }
 
   // 2 High Launch Jump Pads near central plaza corners
@@ -424,26 +469,26 @@ function buildArenaData(): ArenaData {
     addDestructible(bx, by, bz, isCore ? 0.85 : 0.7, isCore ? 0.85 : 0.7, isCore ? 0.85 : 0.7, kind);
   }
 
-  // B. Destructible Sky-Bridges connecting Corner Towers to Mid-Ring Overlook Decks (y = 6.25)
-  // Along Z = ±35 between x = -28..-8 and x = 8..28
-  for (const sz of [-35, 35]) {
+  // B. Destructible Sky-Bridges connecting Corner Towers to Mid-Ring Overlook Decks (y = 6.25, clear of ramps!)
+  // Along Z = ±31.5 between x = -28..-8 and x = 8..28
+  for (const sz of [-31.5, 31.5]) {
     for (let x = -26; x <= -10; x += 4) {
-      addDestructible(x, 6.25, sz, 1.9, 0.35, 2.1, 'bridge');
+      addDestructible(x, 6.25, sz, 1.9, 0.35, 2.0, 'bridge');
     }
     for (let x = 10; x <= 26; x += 4) {
-      addDestructible(x, 6.25, sz, 1.9, 0.35, 2.1, 'bridge');
+      addDestructible(x, 6.25, sz, 1.9, 0.35, 2.0, 'bridge');
     }
     // Explosive core in the middle of bridge flanks!
     addDestructible(-18, 7.4, sz, 0.8, 0.8, 0.8, 'core');
     addDestructible(18, 7.4, sz, 0.8, 0.8, 0.8, 'core');
   }
-  // Along X = ±35 between z = -28..-8 and z = 8..28
-  for (const sx of [-35, 35]) {
+  // Along X = ±31.5 between z = -28..-8 and z = 8..28
+  for (const sx of [-31.5, 31.5]) {
     for (let z = -26; z <= -10; z += 4) {
-      addDestructible(sx, 6.25, z, 2.1, 0.35, 1.9, 'bridge');
+      addDestructible(sx, 6.25, z, 2.0, 0.35, 1.9, 'bridge');
     }
     for (let z = 10; z <= 26; z += 4) {
-      addDestructible(sx, 6.25, z, 2.1, 0.35, 1.9, 'bridge');
+      addDestructible(sx, 6.25, z, 2.0, 0.35, 1.9, 'bridge');
     }
     addDestructible(sx, 7.4, -18, 0.8, 0.8, 0.8, 'core');
     addDestructible(sx, 7.4, 18, 0.8, 0.8, 0.8, 'core');
@@ -456,137 +501,152 @@ function buildArenaData(): ArenaData {
     }
   }
 
-  // D. Plaza & Ring Destructible Cargo Crates, Glass Barriers & Pillars
+  // D. Carvable 1.4m Voxel Decor: Inner Neon Walls, Tower Columns, Support Pillars, Guardrails, Glass & Crates
+  const VOXEL = 1.4;
+
+  // D1. 8 Inner Neon Wallrun Walls (subdivided into 11x4 = 44 cubes each -> wallrun on them AND carve holes through them!)
+  const innerWalls: [number, number, number, number, number, number, number][] = [
+    [-21.5, 0, -27.3, -20.1, 5.6, -11.9, 0x00f5ff],
+    [20.1, 0, -27.3, 21.5, 5.6, -11.9, 0xff2a85],
+    [-21.5, 0, 11.9, -20.1, 5.6, 27.3, 0xff2a85],
+    [20.1, 0, 11.9, 21.5, 5.6, 27.3, 0x00f5ff],
+    [-27.3, 0, -21.5, -11.9, 5.6, -20.1, 0xa855f7],
+    [11.9, 0, -21.5, 27.3, 5.6, -20.1, 0x39ff14],
+    [-27.3, 0, 20.1, -11.9, 5.6, 21.5, 0x39ff14],
+    [11.9, 0, 20.1, 27.3, 5.6, 21.5, 0xa855f7],
+  ];
+  for (const [x0, y0, z0, x1, y1, z1, col] of innerWalls) {
+    addVoxelVolume(x0, y0, z0, x1, y1, z1, VOXEL, 'wall', col);
+  }
+
+  // D2. 4 Corner Tower Central Columns (2x4x2 cubes) & 16 Corner Support Pillars (1x4x1 cubes)
+  for (const [cx, cz, col] of corners) {
+    addVoxelVolume(cx - 1.4, 6.5, cz - 1.4, cx + 1.4, 12.1, cz + 1.4, VOXEL, 'wall', col);
+    for (const ox of [-8.5, 8.5]) {
+      for (const oz of [-8.5, 8.5]) {
+        addVoxelVolume(cx + ox - 0.7, 0, cz + oz - 0.7, cx + ox + 0.7, 5.6, cz + oz + 0.7, VOXEL, 'pillar');
+      }
+    }
+  }
+
+  // D3. 8 Mid-Deck Support Legs (1x4x1 voxel pillars)
+  for (const [mx, mz, mhx, mhz] of midDecks) {
+    addVoxelVolume(mx - mhx * 0.7 - 0.7, 0, mz - mhz * 0.7 - 0.7, mx - mhx * 0.7 + 0.7, 5.6, mz - mhz * 0.7 + 0.7, VOXEL, 'pillar');
+    addVoxelVolume(mx + mhx * 0.7 - 0.7, 0, mz + mhz * 0.7 - 0.7, mx + mhx * 0.7 + 0.7, 5.6, mz + mhz * 0.7 + 0.7, VOXEL, 'pillar');
+  }
+
+  // D4. 8 Perimeter Safety Rail Battlements (14x1x1 carvable cubes — punch enemies straight into the void!)
+  const railVoxelSegs: [number, number, number, number][] = [
+    [-53.2, -57.4, -33.6, -56.0],
+    [33.6, -57.4, 53.2, -56.0],
+    [-53.2, 56.0, -33.6, 57.4],
+    [33.6, 56.0, 53.2, 57.4],
+    [-57.4, -53.2, -56.0, -33.6],
+    [-57.4, 33.6, -56.0, 53.2],
+    [56.0, -53.2, 57.4, -33.6],
+    [56.0, 33.6, 57.4, 53.2],
+  ];
+  for (const [x0, z0, x1, z1] of railVoxelSegs) {
+    addVoxelVolume(x0, 0, z0, x1, 1.4, z1, VOXEL, 'wall', 0xff2a85);
+  }
+
+  // D5. Glass Barrier Walls (Corner decks + open off-ramp ground lanes, 3x2x1 voxel glass)
+  const glassVolumes: [number, number, number, number, number, number][] = [
+    [-29.4, 0, -12.7, -25.2, 2.8, -11.3],
+    [25.2, 0, 11.3, 29.4, 2.8, 12.7],
+    [-12.7, 0, 25.2, -11.3, 2.8, 29.4],
+    [11.3, 0, -29.4, 12.7, 2.8, -25.2],
+    [-40.1, 6.5, -31.7, -35.9, 9.3, -30.3],
+    [35.9, 6.5, -31.7, 40.1, 9.3, -30.3],
+    [-40.1, 6.5, 30.3, -35.9, 9.3, 31.7],
+    [35.9, 6.5, 30.3, 40.1, 9.3, 31.7],
+    [-31.7, 6.5, -40.1, -30.3, 9.3, -35.9],
+    [30.3, 6.5, -40.1, 31.7, 9.3, -35.9],
+    [-31.7, 6.5, 35.9, -30.3, 9.3, 40.1],
+    [30.3, 6.5, 35.9, 31.7, 9.3, 40.1],
+  ];
+  for (const [x0, y0, z0, x1, y1, z1] of glassVolumes) {
+    addVoxelVolume(x0, y0, z0, x1, y1, z1, VOXEL, 'glass');
+  }
+
+  // D6. Open-Lane Destructible Voxel Pillars (1x3x1 cubes, clear of ramps & jump pads)
+  const lanePillarCols: [number, number][] = [
+    [-12, 12],
+    [12, -12],
+    [-30, -24],
+    [30, -24],
+    [-30, 24],
+    [30, 24],
+    [-24, -30],
+    [24, 30],
+  ];
+  for (const [px, pz] of lanePillarCols) {
+    addVoxelVolume(px - 0.7, 0, pz - 0.7, px + 0.7, 4.2, pz + 0.7, VOXEL, 'pillar');
+  }
+
+  // D7. Cargo Crates & Explosive Energy Cores (1.4m cubes, verified clear of ramps)
   const cratePositions: [number, number, number][] = [
-    [-7, 2.4, -7],
-    [7, 2.4, -7],
-    [-7, 2.4, 7],
-    [7, 2.4, 7],
-    [-16, 0.9, 10],
-    [-16, 2.6, 10],
-    [16, 0.9, -10],
-    [16, 2.6, -10],
-    [10, 0.9, 16],
-    [-10, 0.9, -16],
-    [-28, 0.9, -10],
-    [-28, 0.9, 10],
-    [28, 0.9, -10],
-    [28, 0.9, 10],
-    [-10, 0.9, -28],
-    [10, 0.9, -28],
-    [-10, 0.9, 28],
-    [10, 0.9, 28],
-    [-46, 0.9, -20],
-    [-46, 0.9, 20],
-    [46, 0.9, -20],
-    [46, 0.9, 20],
-    [-20, 0.9, -46],
-    [20, 0.9, -46],
-    [-20, 0.9, 46],
-    [20, 0.9, 46],
+    [-7, 2.3, -7],
+    [7, 2.3, -7],
+    [-7, 2.3, 7],
+    [7, 2.3, 7],
+    [-16, 0.7, 10],
+    [-16, 2.1, 10],
+    [16, 0.7, -10],
+    [16, 2.1, -10],
+    [10, 0.7, 16],
+    [-10, 0.7, -16],
+    [-28, 0.7, -10],
+    [-28, 0.7, 10],
+    [28, 0.7, -10],
+    [28, 0.7, 10],
+    [-10, 0.7, -28],
+    [10, 0.7, -28],
+    [-10, 0.7, 28],
+    [10, 0.7, 28],
+    [-46, 0.7, -20],
+    [-46, 0.7, 20],
+    [46, 0.7, -20],
+    [46, 0.7, 20],
+    [-20, 0.7, -46],
+    [20, 0.7, -46],
+    [-20, 0.7, 46],
+    [20, 0.7, 46],
+    [-20, 0.7, -6],
+    [-20, 0.7, 6],
+    [20, 0.7, -6],
+    [20, 0.7, 6],
+    [-6, 0.7, -20],
+    [6, 0.7, -20],
+    [-6, 0.7, 20],
+    [6, 0.7, 20],
+    [-3, 7.2, -34],
+    [3, 7.2, -34],
+    [-3, 7.2, 34],
+    [3, 7.2, 34],
   ];
   for (const [cx, cy, cz] of cratePositions) {
-    addDestructible(cx, cy, cz, 0.9, 0.9, 0.9, 'crate');
+    if (!overlapsAnyRamp(cx, cy, cz, 0.7, 0.7, 0.7)) {
+      addDestructible(cx, cy, cz, 0.7, 0.7, 0.7, 'crate');
+    }
   }
 
-  // Glass Shield Walls on Mid-Ring & Corner Decks (super fun to shatter through during dashes!)
-  const glassWalls: [number, number, number, number, number, number][] = [
-    [-25, 1.75, 0, 0.3, 1.75, 2.5],
-    [25, 1.75, 0, 0.3, 1.75, 2.5],
-    [0, 1.75, -25, 2.5, 1.75, 0.3],
-    [0, 1.75, 25, 2.5, 1.75, 0.3],
-    [-38, 8.2, -31, 2.8, 1.6, 0.3],
-    [38, 8.2, -31, 2.8, 1.6, 0.3],
-    [-38, 8.2, 31, 2.8, 1.6, 0.3],
-    [38, 8.2, 31, 2.8, 1.6, 0.3],
-    [-31, 8.2, -38, 0.3, 1.6, 2.8],
-    [31, 8.2, -38, 0.3, 1.6, 2.8],
-    [-31, 8.2, 38, 0.3, 1.6, 2.8],
-    [31, 8.2, 38, 0.3, 1.6, 2.8],
-  ];
-  for (const [gx, gy, gz, hx, hy, hz] of glassWalls) {
-    addDestructible(gx, gy, gz, hx, hy, hz, 'glass');
-  }
-
-  // Destructible Neon Pillars on outer ring + explosive cores beside crates
-  const pillarPositions: [number, number, number][] = [
-    [-13, 2.2, 0],
-    [13, 2.2, 0],
-    [0, 2.2, -13],
-    [0, 2.2, 13],
-    [-30, 2.2, -24],
-    [30, 2.2, -24],
-    [-30, 2.2, 24],
-    [30, 2.2, 24],
-    [-24, 2.2, -30],
-    [24, 2.2, -30],
-    [-24, 2.2, 30],
-    [24, 2.2, 30],
-  ];
-  for (const [px, py, pz] of pillarPositions) {
-    addDestructible(px, py, pz, 0.85, 2.2, 0.85, 'pillar');
-  }
-
-  // Extra ground-level Explosive Energy Cores near high-traffic routes
   const extraCores: [number, number, number][] = [
-    [-26, 1.0, -26],
-    [26, 1.0, -26],
-    [-26, 1.0, 26],
-    [26, 1.0, 26],
-    [0, 7.6, -34],
-    [0, 7.6, 34],
+    [-26, 0.85, -26],
+    [26, 0.85, -26],
+    [-26, 0.85, 26],
+    [26, 0.85, 26],
+    [0, 7.4, -34],
+    [0, 7.4, 34],
+    [-18, 0.85, -11],
+    [18, 0.85, -11],
+    [-18, 0.85, 11],
+    [18, 0.85, 11],
   ];
   for (const [ex, ey, ez] of extraCores) {
-    addDestructible(ex, ey, ez, 0.85, 0.85, 0.85, 'core');
-  }
-
-  // E. Additional Destructible Scenery along lanes & decks (IDs appended after 128)
-  const laneCrates: [number, number, number][] = [
-    [-20, 0.9, -6],
-    [-20, 0.9, 6],
-    [20, 0.9, -6],
-    [20, 0.9, 6],
-    [-6, 0.9, -20],
-    [6, 0.9, -20],
-    [-6, 0.9, 20],
-    [6, 0.9, 20],
-    [-3, 7.3, -34],
-    [3, 7.3, -34],
-    [-3, 7.3, 34],
-    [3, 7.3, 34],
-  ];
-  for (const [lx, ly, lz] of laneCrates) {
-    addDestructible(lx, ly, lz, 0.78, 0.78, 0.78, 'crate');
-  }
-
-  const outerGlass: [number, number, number, number, number, number][] = [
-    [-42, 1.6, 0, 0.3, 1.6, 2.4],
-    [42, 1.6, 0, 0.3, 1.6, 2.4],
-    [0, 1.6, -42, 2.4, 1.6, 0.3],
-    [0, 1.6, 42, 2.4, 1.6, 0.3],
-  ];
-  for (const [gx, gy, gz, hx, hy, hz] of outerGlass) {
-    addDestructible(gx, gy, gz, hx, hy, hz, 'glass');
-  }
-
-  const lanePillars: [number, number, number][] = [
-    [-42, 2.2, -16],
-    [-42, 2.2, 16],
-    [42, 2.2, -16],
-    [42, 2.2, 16],
-  ];
-  for (const [px, py, pz] of lanePillars) {
-    addDestructible(px, py, pz, 0.85, 2.2, 0.85, 'pillar');
-  }
-
-  const midCores: [number, number, number][] = [
-    [-21, 1.0, 0],
-    [21, 1.0, 0],
-    [0, 1.0, -21],
-    [0, 1.0, 21],
-  ];
-  for (const [mx, my, mz] of midCores) {
-    addDestructible(mx, my, mz, 0.85, 0.85, 0.85, 'core');
+    if (!overlapsAnyRamp(ex, ey, ez, 0.85, 0.85, 0.85)) {
+      addDestructible(ex, ey, ez, 0.85, 0.85, 0.85, 'core');
+    }
   }
 
   // 7. 12 Well-Spaced Spawn Points facing toward center
@@ -622,42 +682,185 @@ function buildArenaData(): ArenaData {
   addPickup(-36.5, 7.6, 0, 1.8, PickupKind.Shield);
   addPickup(36.5, 7.6, 0, 1.8, PickupKind.Shield);
 
-  // 9. Intangible Geometry-Dash Style Aerial Orbs (jump / dash / boost chains)
-  const addAirOrb = (x: number, y: number, z: number, kind: AirOrbKind, radius = 2.4) => {
+  // 9. Intangible Geometry-Dash Style Aerial Orbs (generous 5.4m reach + accessible ascent chains)
+  const addAirOrb = (x: number, y: number, z: number, kind: AirOrbKind, radius = 5.4) => {
     const color = kind === 'jump' ? 0xffe600 : kind === 'dash' ? 0x00f5ff : 0xff2a85;
     airOrbs.push({ id: oId++, x, y, z, radius, kind, color });
   };
-  // Inner radial ascent orbs leading from central ring up toward mid-sky platforms & World Slash shrine
-  addAirOrb(-11, 8.2, 0, 'jump');
-  addAirOrb(11, 8.2, 0, 'jump');
-  addAirOrb(0, 8.2, -11, 'jump');
-  addAirOrb(0, 8.2, 11, 'jump');
+  // Inner radial ascent orbs (easily reachable with a jump/dash from plaza/dais/ramps)
+  addAirOrb(-11, 5.2, 0, 'jump');
+  addAirOrb(11, 5.2, 0, 'jump');
+  addAirOrb(0, 5.2, -11, 'jump');
+  addAirOrb(0, 5.2, 11, 'jump');
 
-  addAirOrb(-11, 14.5, 0, 'dash');
-  addAirOrb(11, 14.5, 0, 'dash');
-  addAirOrb(0, 14.5, -11, 'dash');
-  addAirOrb(0, 14.5, 11, 'dash');
+  // Open diagonal courtyard jump entry orbs (clear of inner wallrun lanes)
+  addAirOrb(-28, 5.2, -28, 'jump');
+  addAirOrb(28, 5.2, -28, 'jump');
+  addAirOrb(-28, 5.2, 28, 'jump');
+  addAirOrb(28, 5.2, 28, 'jump');
 
-  // Diagonal sky-chain orbs linking corner upper decks (y=13) to central high halo
-  addAirOrb(-26, 15.0, -26, 'boost');
-  addAirOrb(26, 15.0, -26, 'boost');
-  addAirOrb(-26, 15.0, 26, 'boost');
-  addAirOrb(26, 15.0, 26, 'boost');
+  addAirOrb(-11, 11.2, 0, 'dash');
+  addAirOrb(11, 11.2, 0, 'dash');
+  addAirOrb(0, 11.2, -11, 'dash');
+  addAirOrb(0, 11.2, 11, 'dash');
 
-  addAirOrb(-15, 18.5, -15, 'dash');
-  addAirOrb(15, 18.5, -15, 'dash');
-  addAirOrb(-15, 18.5, 15, 'dash');
-  addAirOrb(15, 18.5, 15, 'dash');
+  // Diagonal sky-chain orbs linking corner decks to central high halo
+  addAirOrb(-26, 10.5, -26, 'boost');
+  addAirOrb(26, 10.5, -26, 'boost');
+  addAirOrb(-26, 10.5, 26, 'boost');
+  addAirOrb(26, 10.5, 26, 'boost');
+
+  addAirOrb(-15, 16.5, -15, 'dash');
+  addAirOrb(15, 16.5, -15, 'dash');
+  addAirOrb(-15, 16.5, 15, 'dash');
+  addAirOrb(15, 16.5, 15, 'dash');
 
   // Outer perimeter skyway ring orbs (chaining above wallrun billboards!)
-  addAirOrb(-30, 11.5, -35, 'jump');
-  addAirOrb(30, 11.5, -35, 'jump');
-  addAirOrb(-30, 11.5, 35, 'jump');
-  addAirOrb(30, 11.5, 35, 'jump');
-  addAirOrb(0, 21.5, -14, 'boost');
-  addAirOrb(0, 21.5, 14, 'boost');
+  addAirOrb(-30, 9.0, -35, 'jump');
+  addAirOrb(30, 9.0, -35, 'jump');
+  addAirOrb(-30, 9.0, 35, 'jump');
+  addAirOrb(30, 9.0, 35, 'jump');
+  addAirOrb(0, 19.0, -14, 'boost');
+  addAirOrb(0, 19.0, 14, 'boost');
 
-  return { solids, ramps, jumpPads, destructibles, spawns, pickups, airOrbs };
+  // Build zero-allocation 2D XZ spatial hash grid over destructibles (-64..+64, 4m cells)
+  const gridMin = -64;
+  const gridCellSize = 4;
+  const gridDim = 32;
+  const cellCount = gridDim * gridDim;
+  const counts = new Int32Array(cellCount);
+  const toCell = (v: number) => Math.max(0, Math.min(gridDim - 1, Math.floor((v - gridMin) / gridCellSize)));
+
+  for (let i = 0; i < destructibles.length; i++) {
+    const d = destructibles[i];
+    const cx0 = toCell(d.x - d.hx);
+    const cx1 = toCell(d.x + d.hx);
+    const cz0 = toCell(d.z - d.hz);
+    const cz1 = toCell(d.z + d.hz);
+    for (let cz = cz0; cz <= cz1; cz++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        counts[cz * gridDim + cx]++;
+      }
+    }
+  }
+
+  const gridCellStart = new Int32Array(cellCount + 1);
+  let totalRefs = 0;
+  for (let c = 0; c < cellCount; c++) {
+    gridCellStart[c] = totalRefs;
+    totalRefs += counts[c];
+  }
+  gridCellStart[cellCount] = totalRefs;
+
+  const gridIndices = new Int32Array(totalRefs);
+  const offsets = new Int32Array(cellCount);
+  for (let i = 0; i < destructibles.length; i++) {
+    const d = destructibles[i];
+    const cx0 = toCell(d.x - d.hx);
+    const cx1 = toCell(d.x + d.hx);
+    const cz0 = toCell(d.z - d.hz);
+    const cz1 = toCell(d.z + d.hz);
+    for (let cz = cz0; cz <= cz1; cz++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const cell = cz * gridDim + cx;
+        gridIndices[gridCellStart[cell] + offsets[cell]++] = d.id;
+      }
+    }
+  }
+
+  // Precompute [ +X, -X, +Z, -Z ] touching neighbor destructible IDs for seamless voxel wallruns
+  const adjNeighbors = new Int32Array(destructibles.length * 4).fill(-1);
+  for (let i = 0; i < destructibles.length; i++) {
+    const d = destructibles[i];
+    const cx0 = toCell(d.x - d.hx - 0.15);
+    const cx1 = toCell(d.x + d.hx + 0.15);
+    const cz0 = toCell(d.z - d.hz - 0.15);
+    const cz1 = toCell(d.z + d.hz + 0.15);
+    const base = i * 4;
+    for (let cz = cz0; cz <= cz1; cz++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const cell = cz * gridDim + cx;
+        const start = gridCellStart[cell];
+        const end = gridCellStart[cell + 1];
+        for (let k = start; k < end; k++) {
+          const j = gridIndices[k];
+          if (j === i) continue;
+          const o = destructibles[j];
+          const coversY = o.y - o.hy <= d.y - d.hy + 0.05 && o.y + o.hy >= d.y + d.hy - 0.05;
+          if (!coversY) continue;
+          const coversZ = o.z - o.hz <= d.z - d.hz + 0.05 && o.z + o.hz >= d.z + d.hz - 0.05;
+          if (coversZ) {
+            if (Math.abs(d.x + d.hx - (o.x - o.hx)) < 0.08) adjNeighbors[base] = j;
+            else if (Math.abs(d.x - d.hx - (o.x + o.hx)) < 0.08) adjNeighbors[base + 1] = j;
+          }
+          const coversX = o.x - o.hx <= d.x - d.hx + 0.05 && o.x + o.hx >= d.x + d.hx - 0.05;
+          if (coversX) {
+            if (Math.abs(d.z + d.hz - (o.z - o.hz)) < 0.08) adjNeighbors[base + 2] = j;
+            else if (Math.abs(d.z - d.hz - (o.z + o.hz)) < 0.08) adjNeighbors[base + 3] = j;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    solids,
+    ramps,
+    jumpPads,
+    destructibles,
+    spawns,
+    pickups,
+    airOrbs,
+    gridMin,
+    gridCellSize,
+    gridDim,
+    gridCellStart,
+    gridIndices,
+    adjNeighbors,
+  };
+}
+
+let visitStamp = new Uint32Array(1024);
+let visitGen = 1;
+
+export function forEachDestructibleInXZ(
+  arena: ArenaData,
+  minX: number,
+  maxX: number,
+  minZ: number,
+  maxZ: number,
+  fn: (id: number) => void
+): void {
+  if (visitStamp.length < arena.destructibles.length) {
+    visitStamp = new Uint32Array(arena.destructibles.length + 256);
+  }
+  visitGen = (visitGen + 1) >>> 0;
+  if (visitGen === 0) {
+    visitStamp.fill(0);
+    visitGen = 1;
+  }
+
+  const { gridMin, gridCellSize, gridDim, gridCellStart, gridIndices } = arena;
+  const cx0 = Math.max(0, Math.min(gridDim - 1, Math.floor((minX - gridMin) / gridCellSize)));
+  const cx1 = Math.max(0, Math.min(gridDim - 1, Math.floor((maxX - gridMin) / gridCellSize)));
+  const cz0 = Math.max(0, Math.min(gridDim - 1, Math.floor((minZ - gridMin) / gridCellSize)));
+  const cz1 = Math.max(0, Math.min(gridDim - 1, Math.floor((maxZ - gridMin) / gridCellSize)));
+
+  for (let cz = cz0; cz <= cz1; cz++) {
+    const rowBase = cz * gridDim;
+    for (let cx = cx0; cx <= cx1; cx++) {
+      const cell = rowBase + cx;
+      const start = gridCellStart[cell];
+      const end = gridCellStart[cell + 1];
+      for (let idx = start; idx < end; idx++) {
+        const id = gridIndices[idx];
+        if (visitStamp[id] !== visitGen) {
+          visitStamp[id] = visitGen;
+          fn(id);
+        }
+      }
+    }
+  }
 }
 
 export function getArenaData(): ArenaData {
@@ -703,17 +906,21 @@ export function checkJumpPads(pos: Vec3Like, radius = PLAYER_RADIUS): JumpPad | 
 
 export function checkAirOrbs(pos: Vec3Like, radius = PLAYER_RADIUS): AirOrb | null {
   const { airOrbs } = getArenaData();
+  let best: AirOrb | null = null;
+  let bestDistSq = Infinity;
   for (let i = 0; i < airOrbs.length; i++) {
     const orb = airOrbs[i];
     const dx = pos.x - orb.x;
     const dy = pos.y - orb.y;
     const dz = pos.z - orb.z;
     const maxR = orb.radius + radius;
-    if (dx * dx + dy * dy + dz * dz <= maxR * maxR) {
-      return orb;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 <= maxR * maxR && d2 < bestDistSq) {
+      bestDistSq = d2;
+      best = orb;
     }
   }
-  return null;
+  return best;
 }
 
 export function isWithinArenaBounds(x: number, y: number, z: number): boolean {
@@ -736,7 +943,11 @@ function resolveBoxAABB(
   hx: number,
   hy: number,
   hz: number,
-  out: CollisionResult
+  out: CollisionResult,
+  ignorePosX = false,
+  ignoreNegX = false,
+  ignorePosZ = false,
+  ignoreNegZ = false
 ): void {
   const dx = pos.x - bx;
   const px = hx + radius - Math.abs(dx);
@@ -764,15 +975,22 @@ function resolveBoxAABB(
   const penBottom = playerTop - boxBottom;
   const py = penTop < penBottom ? penTop : penBottom;
 
+  const signX = dx >= 0 ? 1 : -1;
+  const signZ = dz >= 0 ? 1 : -1;
+  const xBlocked = (signX > 0 && ignorePosX) || (signX < 0 && ignoreNegX);
+  const zBlocked = (signZ > 0 && ignorePosZ) || (signZ < 0 && ignoreNegZ);
+  const effPx = xBlocked && !zBlocked ? Infinity : px;
+  const effPz = zBlocked && !xBlocked ? Infinity : pz;
+
   // Step-up grace for low curbs / platforms when moving horizontally
-  if (penTop > 0 && penTop <= 0.36 && vel.y <= 3 && (px < py || pz < py)) {
+  if (penTop > 0 && penTop <= 0.36 && vel.y <= 3 && (effPx < py || effPz < py)) {
     pos.y = boxTop;
     if (vel.y < 0) vel.y = 0;
     out.grounded = true;
     return;
   }
 
-  if (py <= px && py <= pz) {
+  if (py <= effPx && py <= effPz) {
     if (penTop <= penBottom) {
       pos.y = boxTop;
       if (vel.y < 0) vel.y = 0;
@@ -782,14 +1000,12 @@ function resolveBoxAABB(
       if (vel.y > 0) vel.y = 0;
       out.hitCeiling = true;
     }
-  } else if (px < pz) {
-    const sign = dx >= 0 ? 1 : -1;
-    pos.x += sign * px;
-    if (vel.x * sign < 0) vel.x = 0;
+  } else if (effPx < effPz) {
+    pos.x += signX * px;
+    if (vel.x * signX < 0) vel.x = 0;
   } else {
-    const sign = dz >= 0 ? 1 : -1;
-    pos.z += sign * pz;
-    if (vel.z * sign < 0) vel.z = 0;
+    pos.z += signZ * pz;
+    if (vel.z * signZ < 0) vel.z = 0;
   }
 }
 
@@ -821,11 +1037,32 @@ export function resolvePlayerCollisions(
       resolveBoxAABB(pos, vel, radius, height, b.x, b.y, b.z, b.hx, b.hy, b.hz, out);
     }
 
-    for (let i = 0; i < arena.destructibles.length; i++) {
-      if (brokenMask && brokenMask[i]) continue;
-      const d = arena.destructibles[i];
-      resolveBoxAABB(pos, vel, radius, height, d.x, d.y, d.z, d.hx, d.hy, d.hz, out);
-    }
+    forEachDestructibleInXZ(arena, pos.x - radius - 1.5, pos.x + radius + 1.5, pos.z - radius - 1.5, pos.z + radius + 1.5, (id) => {
+      if (brokenMask && brokenMask[id]) return;
+      const d = arena.destructibles[id];
+      const base = id * 4;
+      const nPX = arena.adjNeighbors[base];
+      const nNX = arena.adjNeighbors[base + 1];
+      const nPZ = arena.adjNeighbors[base + 2];
+      const nNZ = arena.adjNeighbors[base + 3];
+      resolveBoxAABB(
+        pos,
+        vel,
+        radius,
+        height,
+        d.x,
+        d.y,
+        d.z,
+        d.hx,
+        d.hy,
+        d.hz,
+        out,
+        nPX >= 0 && (!brokenMask || !brokenMask[nPX]),
+        nNX >= 0 && (!brokenMask || !brokenMask[nNX]),
+        nPZ >= 0 && (!brokenMask || !brokenMask[nPZ]),
+        nNZ >= 0 && (!brokenMask || !brokenMask[nNZ])
+      );
+    });
 
     // Ramps (solid wedge: ride slope from top/low end, solid horizontal push-out on side/back walls)
     const RAMP_MAX_STEP_UP = 0.52;
@@ -913,6 +1150,50 @@ export function resolvePlayerCollisions(
       out.wallPreferred = isPreferred;
     }
   }
+
+  // Also detect wallrun contacts along intact carvable voxel walls/pillars
+  forEachDestructibleInXZ(
+    arena,
+    pos.x - probeExpand - 1.5,
+    pos.x + probeExpand + 1.5,
+    pos.z - probeExpand - 1.5,
+    pos.z + probeExpand + 1.5,
+    (id) => {
+      if (brokenMask && brokenMask[id]) return;
+      const d = arena.destructibles[id];
+      if (d.kind !== 'wall' && d.kind !== 'pillar') return;
+      const boxTop = d.y + d.hy;
+      const boxBottom = d.y - d.hy;
+      if (pos.y + height * 0.7 < boxBottom || pos.y + 0.25 > boxTop) return;
+
+      const dx = pos.x - d.x;
+      const dz = pos.z - d.z;
+      const px = d.hx + probeExpand - Math.abs(dx);
+      const pz = d.hz + probeExpand - Math.abs(dz);
+      if (px <= 0 || pz <= 0) return;
+
+      let nx = 0;
+      let nz = 0;
+      let dist = 0;
+      if (px < pz) {
+        nx = dx >= 0 ? 1 : -1;
+        dist = Math.abs(dx) - d.hx;
+      } else {
+        nz = dz >= 0 ? 1 : -1;
+        dist = Math.abs(dz) - d.hz;
+      }
+
+      const isPreferred = d.kind === 'wall';
+      const score = dist - (isPreferred ? 0.25 : 0);
+      if (score < bestDist) {
+        bestDist = score;
+        out.hasWallContact = true;
+        out.wallNormalX = nx;
+        out.wallNormalZ = nz;
+        out.wallPreferred = isPreferred;
+      }
+    }
+  );
 
   return out;
 }

@@ -1,4 +1,4 @@
-import { ArenaData, Vec3Like } from './arena.js';
+import { ArenaData, Vec3Like, forEachDestructibleInXZ } from './arena.js';
 import { AttackKind, PLAYER_HEIGHT, PLAYER_RADIUS } from './constants.js';
 
 export interface AttackSpec {
@@ -23,7 +23,7 @@ export const ATTACK_SPECS: Record<AttackKind, AttackSpec> = {
     radius: 1.5,
     knockbackHoriz: 8.5,
     knockbackUp: 3.5,
-    blockDamage: 25,
+    blockDamage: 22,
   },
   [AttackKind.Slash2]: {
     kind: AttackKind.Slash2,
@@ -34,7 +34,7 @@ export const ATTACK_SPECS: Record<AttackKind, AttackSpec> = {
     radius: 1.6,
     knockbackHoriz: 9.0,
     knockbackUp: 3.5,
-    blockDamage: 25,
+    blockDamage: 26,
   },
   [AttackKind.Slash3]: {
     kind: AttackKind.Slash3,
@@ -50,13 +50,13 @@ export const ATTACK_SPECS: Record<AttackKind, AttackSpec> = {
   [AttackKind.FlashWave]: {
     kind: AttackKind.FlashWave,
     cooldownMs: 360,
-    baseDamage: 28, // scales up to ~58 with charge
+    baseDamage: 14, // scales sharply to 78 at full charge
     range: 28,
     coneDot: 0.9,
     radius: 1.75, // scales with charge
     knockbackHoriz: 14,
     knockbackUp: 5,
-    blockDamage: 32,
+    blockDamage: 24,
   },
   [AttackKind.Uppercut]: {
     kind: AttackKind.Uppercut,
@@ -72,13 +72,13 @@ export const ATTACK_SPECS: Record<AttackKind, AttackSpec> = {
   [AttackKind.FlashSlam]: {
     kind: AttackKind.FlashSlam,
     cooldownMs: 2600,
-    baseDamage: 42, // scales with charge/impact speed up to ~75
+    baseDamage: 24, // scales sharply to 84 on high slam
     range: 0,
     coneDot: -1,
     radius: 7.2,
     knockbackHoriz: 18,
     knockbackUp: 12.5,
-    blockDamage: 80,
+    blockDamage: 42,
   },
   [AttackKind.FlashNova]: {
     kind: AttackKind.FlashNova,
@@ -95,12 +95,12 @@ export const ATTACK_SPECS: Record<AttackKind, AttackSpec> = {
     kind: AttackKind.WorldSlash,
     cooldownMs: 1000,
     baseDamage: 999,
-    range: 160,
+    range: 165,
     coneDot: 0.95,
-    radius: 5.2,
+    radius: 6.8,
     knockbackHoriz: 32,
     knockbackUp: 16,
-    blockDamage: 255,
+    blockDamage: 9999,
   },
 };
 
@@ -126,9 +126,9 @@ export function computeAttackDamage(
   const clampedCharge = Math.max(0, Math.min(1, charge));
   let dmg = spec.baseDamage;
   if (kind === AttackKind.FlashWave) {
-    dmg = spec.baseDamage * (1 + clampedCharge * 1.05);
+    dmg = spec.baseDamage + 64 * Math.pow(clampedCharge, 1.5);
   } else if (kind === AttackKind.FlashSlam) {
-    dmg = spec.baseDamage * (1 + clampedCharge * 0.75);
+    dmg = spec.baseDamage + 60 * Math.pow(clampedCharge, 1.35);
   }
   return Math.round(dmg * computeMomentumScale(speed));
 }
@@ -224,11 +224,24 @@ function pointToBoxDistSq(
   return dx * dx + dy * dy + dz * dz;
 }
 
+export function computeBlockDamage(kind: AttackKind, charge = 0, damageMult = 1): number {
+  if (kind === AttackKind.WorldSlash) return 9999;
+  const spec = getAttackSpec(kind);
+  const c = Math.max(0, Math.min(1, charge));
+  if (kind === AttackKind.FlashWave) {
+    return Math.max(1, Math.round((spec.blockDamage + 106 * Math.pow(c, 1.35)) * damageMult));
+  }
+  if (kind === AttackKind.FlashSlam) {
+    return Math.max(1, Math.round((spec.blockDamage + 98 * Math.pow(c, 1.35)) * damageMult));
+  }
+  return Math.max(1, Math.round(spec.blockDamage * damageMult));
+}
+
 export function evaluateWorldSlashCorridor(
   origin: Vec3Like,
   dir: Vec3Like,
-  length = 160,
-  radius = 5.2,
+  length = 165,
+  radius = 6.8,
   targetPos: Vec3Like,
   targetRadius = PLAYER_RADIUS,
   targetHeight = PLAYER_HEIGHT
@@ -250,15 +263,10 @@ export function evaluateDestructibleHits(
   const reachMult = 1 + Math.min(0.25, Math.max(0, (speed - 14) / 40) * 0.25);
   const hits: number[] = [];
 
-  for (let i = 0; i < arena.destructibles.length; i++) {
-    if (brokenMask[i]) continue;
-    const d = arena.destructibles[i];
-
-    if (kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova) {
-      const r = spec.radius * (kind === AttackKind.FlashSlam ? 1 + clampedCharge * 0.4 : 1);
-      const distSq = pointToBoxDistSq(origin.x, origin.y, origin.z, d.x, d.y, d.z, d.hx, d.hy, d.hz);
-      if (distSq <= r * r) hits.push(d.id);
-    } else if (kind === AttackKind.WorldSlash) {
+  if (kind === AttackKind.WorldSlash) {
+    for (let i = 0; i < arena.destructibles.length; i++) {
+      if (brokenMask[i]) continue;
+      const d = arena.destructibles[i];
       const boxRadius = Math.max(d.hx, d.hy, d.hz);
       if (
         evaluateWorldSlashCorridor(
@@ -273,9 +281,16 @@ export function evaluateDestructibleHits(
       ) {
         hits.push(d.id);
       }
-    } else if (kind === AttackKind.FlashWave) {
-      const len = spec.range * (0.7 + clampedCharge * 0.45);
-      const rad = spec.radius * (0.9 + clampedCharge * 0.85);
+    }
+    return hits;
+  }
+
+  if (kind === AttackKind.FlashWave) {
+    const len = spec.range * (0.7 + clampedCharge * 0.75);
+    const rad = 0.85 + clampedCharge * 1.95;
+    for (let i = 0; i < arena.destructibles.length; i++) {
+      if (brokenMask[i]) continue;
+      const d = arena.destructibles[i];
       const boxRadius = Math.max(d.hx, d.hy, d.hz);
       if (
         evaluateFlashWaveCapsule(
@@ -290,15 +305,49 @@ export function evaluateDestructibleHits(
       ) {
         hits.push(d.id);
       }
-    } else {
-      const range = spec.range * reachMult;
-      const boxRadius = Math.max(d.hx, d.hz) + 0.35;
+    }
+    return hits;
+  }
+
+  if (kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova) {
+    const r = spec.radius * (kind === AttackKind.FlashSlam ? 1 + clampedCharge * 0.4 : 1);
+    forEachDestructibleInXZ(
+      arena,
+      origin.x - r - 2,
+      origin.x + r + 2,
+      origin.z - r - 2,
+      origin.z + r + 2,
+      (id) => {
+        if (brokenMask[id]) return;
+        const d = arena.destructibles[id];
+        const distSq = pointToBoxDistSq(origin.x, origin.y, origin.z, d.x, d.y, d.z, d.hx, d.hy, d.hz);
+        if (distSq <= r * r) hits.push(d.id);
+      }
+    );
+    return hits;
+  }
+
+  // Tight M1 carving for Slash1/Slash2, wider sweep for Slash3/Uppercut
+  const range = (kind === AttackKind.Slash1 || kind === AttackKind.Slash2 ? spec.range * 0.92 : spec.range) * reachMult;
+  const coneDot = kind === AttackKind.Slash1 || kind === AttackKind.Slash2 ? 0.68 : spec.coneDot;
+  const padRadius = kind === AttackKind.Slash1 || kind === AttackKind.Slash2 ? 0.12 : 0.35;
+
+  forEachDestructibleInXZ(
+    arena,
+    origin.x - range - 2,
+    origin.x + range + 2,
+    origin.z - range - 2,
+    origin.z + range + 2,
+    (id) => {
+      if (brokenMask[id]) return;
+      const d = arena.destructibles[id];
+      const boxRadius = Math.max(d.hx, d.hz) + padRadius;
       if (
         evaluateMeleeArcHit(
           origin,
           dir,
           range,
-          spec.coneDot,
+          coneDot,
           { x: d.x, y: d.y - d.hy, z: d.z },
           boxRadius,
           d.hy * 2
@@ -307,7 +356,7 @@ export function evaluateDestructibleHits(
         hits.push(d.id);
       }
     }
-  }
+  );
 
   return hits;
 }

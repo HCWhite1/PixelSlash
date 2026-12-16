@@ -319,12 +319,12 @@ export class GameRenderer {
     this.arena.syncAllPickups(states);
   }
 
-  spawnBlockBreakVfx(blockId: number, isCoreExplosion = false): void {
+  spawnBlockBreakVfx(blockId: number, isCoreExplosion = false, lightweight = false): void {
     const d = getArenaData().destructibles[blockId];
     if (!d) return;
-    this.vfx.spawnBlockBreak(d.x, d.y, d.z, d.hx, d.hy, d.hz, d.color, isCoreExplosion);
+    this.vfx.spawnBlockBreak(d.x, d.y, d.z, d.hx, d.hy, d.hz, d.color, isCoreExplosion, lightweight);
     if (isCoreExplosion) this.shakeByDistance(d.x, d.y, d.z, 36, 0.9);
-    else this.shakeByDistance(d.x, d.y, d.z, 14, 0.12);
+    else if (!lightweight) this.shakeByDistance(d.x, d.y, d.z, 14, 0.12);
   }
 
   /** Non-lethal hit on a destructible: voxel chips + molten sparks (block's crack glow is driven by updateDestructible). */
@@ -367,9 +367,9 @@ export class GameRenderer {
     this.vfx.spawnJumpPad(x, y, z);
   }
 
-  spawnHitVfx(x: number, y: number, z: number, colorHex: number, isKill: boolean): void {
-    this.vfx.spawnHit(x, y, z, colorHex, isKill);
-    if (isKill) this.shakeByDistance(x, y, z, 20, 0.3);
+  spawnHitVfx(x: number, y: number, z: number, colorHex: number, isKill: boolean, damage = 25): void {
+    this.vfx.spawnHit(x, y, z, colorHex, isKill, damage);
+    if (isKill) this.shakeByDistance(x, y, z, 22, 0.36);
     // flash the matching avatar? hits are positional only; the avatar flashes itself on HP drop.
   }
 

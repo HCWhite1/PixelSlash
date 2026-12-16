@@ -974,8 +974,8 @@ export class ArenaBuilder {
       const boost = def.kind === 'boost';
       const ringA = new THREE.Mesh(torus, ringMat);
       const ringB = new THREE.Mesh(torus, ringMat);
-      ringA.scale.setScalar(boost ? 1.5 : 1.25);
-      ringB.scale.setScalar(boost ? 1.12 : 0.9);
+      ringA.scale.setScalar((boost ? 1.5 : 1.25) * 1.18);
+      ringB.scale.setScalar((boost ? 1.12 : 0.9) * 1.18);
       ringA.frustumCulled = false;
       ringB.frustumCulled = false;
       const core = new THREE.Mesh(ico, coreMat);
@@ -1031,7 +1031,7 @@ export class ArenaBuilder {
       const dx = cam.x - d.x;
       const dy = cam.y - d.y;
       const dz = cam.z - d.z;
-      const rr = d.radius + 1.5;
+      const rr = d.radius + 0.6;
       const target = dx * dx + dy * dy + dz * dz <= rr * rr ? 1 : 0;
       v.near += (target - v.near) * kn;
       const n = v.near;
@@ -1066,7 +1066,7 @@ export class ArenaBuilder {
   // -------------------------------------------------------------------------
 
   private buildDestructibles(): void {
-    const kinds: DestructibleKind[] = ['crate', 'glass', 'pillar', 'bridge', 'core'];
+    const kinds: DestructibleKind[] = ['crate', 'glass', 'pillar', 'bridge', 'core', 'wall'];
     const mats = new Map<DestructibleKind, THREE.MeshBasicMaterial>();
     for (const k of kinds) {
       const tex = getDestructibleTexture(k);
@@ -1101,7 +1101,7 @@ export class ArenaBuilder {
     for (const list of members) {
       const d0 = list[0];
       const tile =
-        d0.kind === 'crate' || d0.kind === 'core'
+        d0.kind === 'crate' || d0.kind === 'core' || d0.kind === 'wall'
           ? Math.max(d0.hx, d0.hz) * 2
           : d0.kind === 'glass'
             ? 2.4
@@ -1183,17 +1183,23 @@ export class ArenaBuilder {
     } else {
       const dmg = 1 - this.hpRatio[id];
       const f = this.flash[id];
-      r = 1 + dmg * 0.55 + f * 0.9;
-      gc = 1 - dmg * 0.38 + f * 0.7;
-      b = 1 - dmg * 0.42 + f * 0.7;
+      if (d.kind === 'wall') {
+        this.tmpColor.setHex(d.color);
+        r = 0.8 + this.tmpColor.r * 0.48;
+        gc = 0.8 + this.tmpColor.g * 0.48;
+        b = 0.8 + this.tmpColor.b * 0.48;
+      }
+      r += dmg * 0.55 + f * 0.9;
+      gc += -dmg * 0.38 + f * 0.7;
+      b += -dmg * 0.42 + f * 0.7;
       if (dmg > 0.001) {
-        // molten crack glow: orange/red pulse that quickens and brightens as the block nears collapse
+        // Physically chip/shrink damaged voxel cube + molten crack glow + shake
+        s = Math.max(0.7, 1 - dmg * 0.16);
         const pulse = 0.5 + 0.5 * Math.sin(t * (5 + dmg * 11) + id * 2.3);
         const heat = dmg * (0.45 + 0.75 * pulse) + f * 0.35;
         r += heat * 0.95;
         gc += heat * 0.22 - dmg * 0.18;
         b -= heat * 0.28;
-        // micro impact shake, decays with the hit flash
         if (f > 0.01) {
           shX = Math.sin(t * 91 + id * 7.1) * f * 0.045;
           shZ = Math.cos(t * 83 + id * 3.7) * f * 0.045;

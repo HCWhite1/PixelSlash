@@ -29,6 +29,7 @@ import {
 } from '../shared/constants.js';
 import {
   MSG_ATTACK_FX,
+  MSG_BLOCKS_BATCH,
   MSG_BLOCK_UPDATE,
   MSG_DESTRUCTIBLES_FULL,
   MSG_HIT,
@@ -44,6 +45,7 @@ import {
   SNAPSHOT_HEADER_BYTES,
   decodeAttackFx,
   decodeBlockUpdate,
+  decodeBlocksBatch,
   decodeDestructiblesFull,
   decodeHit,
   decodeKill,
@@ -59,6 +61,7 @@ import {
   encodeJoin,
   encodePing,
   encodeRespawn,
+  type BlockUpdateMsg,
   type SnapshotMsg,
 } from '../shared/protocol.js';
 import { BOT_NAMES } from '../server/bots.js';
@@ -187,6 +190,55 @@ class TestClient {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function collectBlockUpdates(msgs: readonly Uint8Array[], since = 0): BlockUpdateMsg[] {
+  const out: BlockUpdateMsg[] = [];
+  for (let i = since; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (m[0] === MSG_BLOCK_UPDATE) {
+      const u = decodeBlockUpdate(m);
+      if (u) out.push(u);
+    } else if (m[0] === MSG_BLOCKS_BATCH) {
+      const list = decodeBlocksBatch(m);
+      if (list) out.push(...list);
+    }
+  }
+  return out;
+}
+
+function waitForBlockUpdate(
+  client: TestClient,
+  pred: (u: BlockUpdateMsg) => boolean,
+  since = 0,
+  timeoutMs = 4000
+): Promise<BlockUpdateMsg> {
+  return new Promise((res, rej) => {
+    const timer = setTimeout(() => rej(new Error('timeout waiting for block update')), timeoutMs);
+    const scan = () => {
+      const updates = collectBlockUpdates(client.msgs, since);
+      const match = updates.find(pred);
+      if (match) {
+        clearTimeout(timer);
+        res(match);
+        return true;
+      }
+      return false;
+    };
+    if (scan()) return;
+    const poll = () => {
+      if (!scan()) {
+        client.waitFor(MSG_PONG, () => null, () => false, client.msgs.length, 50).catch(() => {}).then(() => {
+          if (scan()) return;
+        });
+      }
+    };
+    const origInterval = setInterval(() => {
+      if (scan()) clearInterval(origInterval);
+    }, 15);
+    setTimeout(() => clearInterval(origInterval), timeoutMs + 50);
+    void poll;
+  });
+}
 
 function actorIn(snap: SnapshotMsg, id: number) {
   return snap.actors.find((a) => a.id === id);
@@ -510,8 +562,8 @@ describe('websocket gameplay (2 real clients)', () => {
     const hitAttacker = await c1.waitFor(MSG_HIT, decodeHit, (h) => h.targetId === id2, m1);
     expect(hitVictim).toEqual(hitAttacker);
     expect(hitVictim.attackerId).toBe(id1);
-    expect(hitVictim.damage).toBe(57);
-    expect(hitVictim.newHp).toBe(MAX_HP - 57);
+    expect(hitVictim.damage).toBe(78);
+    expect(hitVictim.newHp).toBe(MAX_HP - 78);
     expect(hitVictim.killed).toBe(false);
     expect(hitVictim.kvz).toBeLessThan(-5); // knocked away from the attacker
     expect(hitVictim.kvy).toBeGreaterThan(0);
@@ -594,9 +646,9 @@ describe('websocket gameplay (2 real clients)', () => {
     );
 
     for (const id of coreIds) {
-      const upd = await c2.waitFor(MSG_BLOCK_UPDATE, decodeBlockUpdate, (u) => u.blockId === id && u.broken, m2);
+      const upd = await waitForBlockUpdate(c2, (u) => u.blockId === id && u.broken, m2);
       expect(upd.hp).toBe(0);
-      await c1.waitFor(MSG_BLOCK_UPDATE, decodeBlockUpdate, (u) => u.blockId === id && u.broken, m1);
+      await waitForBlockUpdate(c1, (u) => u.blockId === id && u.broken, m1);
       expect(app.game.getBlockState(id)?.broken).toBe(true);
     }
     // Core 12 (on the halo) is out of reach of core 0's blast: only the chain via core 9 breaks it.
@@ -604,7 +656,7 @@ describe('websocket gameplay (2 real clients)', () => {
     const c12 = arena.destructibles[12];
     expect(Math.max(0, Math.abs(c0.y - c12.y) - c12.hy)).toBeGreaterThan(6.5);
     // Collateral: the glass ring around the core shatters too.
-    const glass = c2.all(MSG_BLOCK_UPDATE, decodeBlockUpdate, m2).filter((u) => arena.destructibles[u.blockId].kind === 'glass' && u.broken);
+    const glass = collectBlockUpdates(c2.msgs, m2).filter((u) => arena.destructibles[u.blockId].kind === 'glass' && u.broken);
     expect(glass.length).toBeGreaterThanOrEqual(1);
 
     // A late joiner sees the broken state in DESTRUCTIBLES_FULL.
@@ -633,7 +685,7 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     sendAttack(a.conn, AttackKind.Slash3, [crate.x + 2.5, 1.5, crate.z], [-1, 0, 0]);
     // 45 block damage vs 40 hp crate
     expect(sim.server.getBlockState(crate.id)?.broken).toBe(true);
-    const brokenMsg = a.sink.of(MSG_BLOCK_UPDATE, decodeBlockUpdate).find((u) => u.blockId === crate.id);
+    const brokenMsg = collectBlockUpdates(a.sink.messages).find((u) => u.blockId === crate.id && u.broken);
     expect(brokenMsg?.broken).toBe(true);
 
     sim.advance(DESTRUCTIBLE_REGEN_MS - 100);
@@ -642,7 +694,7 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     sim.advance(200);
     sim.tick();
     expect(sim.server.getBlockState(crate.id)).toMatchObject({ broken: false, hp: crate.maxHp });
-    const updates = a.sink.of(MSG_BLOCK_UPDATE, decodeBlockUpdate).filter((u) => u.blockId === crate.id);
+    const updates = collectBlockUpdates(a.sink.messages).filter((u) => u.blockId === crate.id);
     expect(updates.at(-1)).toEqual({ blockId: crate.id, hp: crate.maxHp, broken: false, regenPct: 1 });
   });
 
@@ -650,7 +702,7 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     const sim = makeSim();
     const a = sim.join('A');
     const b = sim.join('B');
-    const core = getArenaData().destructibles[123]; // ground core
+    const core = getArenaData().destructibles.find((d) => d.kind === 'core' && d.y < 2)!;
     expect(core.kind).toBe('core');
     sim.server.teleportActor(a.id, core.x + 3, 0, core.z);
     sim.server.teleportActor(b.id, core.x - 1.5, 0, core.z);
@@ -1027,6 +1079,51 @@ describe('PixelSlashServer: validation, destructibles & bots', () => {
     expect(latest.name).toBe('KatanaMain');
     expect(latest.cursorStyle).toBe(nextStyle);
     expect(sim.server.getActor(idA)?.cursorStyle).toBe(nextStyle);
+  });
+
+  it('progressively carves voxel walls: M1 chips, charged RMB shatters, World Slash obliterates in MSG_BLOCKS_BATCH', () => {
+    const sim = makeSim();
+    const attacker = sim.join('Carver');
+    const viewer = sim.join('Viewer');
+
+    // Pick a ground-row inner voxel wall at x = -20.8, y = 0.7, z ~ -19.6
+    const wallCube = getArenaData().destructibles.find(
+      (d) => d.kind === 'wall' && d.y < 1.5 && d.x < -19 && d.x > -22 && d.z < -15
+    )!;
+    expect(wallCube).toBeDefined();
+
+    // Stand 2.5m east of the cube facing -X
+    sim.server.teleportActor(attacker.id, wallCube.x + 2.5, 0, wallCube.z);
+    sendState(attacker.conn, wallCube.x + 2.5, 0, wallCube.z);
+
+    // M1 Slash1 deals small damage (22 vs 55 maxHp) -> chips cube without breaking it
+    sendAttack(attacker.conn, AttackKind.Slash1, [wallCube.x + 2.5, 1.4, wallCube.z], [-1, 0, 0]);
+    const afterM1 = sim.server.getBlockState(wallCube.id)!;
+    expect(afterM1.broken).toBe(false);
+    expect(afterM1.hp).toBeLessThan(wallCube.maxHp);
+    expect(afterM1.hp).toBeGreaterThan(0);
+
+    // Charged RMB FlashWave (charge = 1 -> ~114 block dmg) shatters wall cubes in 1 hit & emits MSG_BLOCKS_BATCH
+    sim.advance(ATTACK_SPECS[AttackKind.FlashWave].cooldownMs + 50);
+    sendAttack(attacker.conn, AttackKind.FlashWave, [wallCube.x + 2.5, 1.4, wallCube.z], [-1, 0, 0], 1);
+    expect(sim.server.getBlockState(wallCube.id)?.broken).toBe(true);
+    expect(viewer.sink.of(MSG_BLOCKS_BATCH, decodeBlocksBatch).length).toBeGreaterThanOrEqual(1);
+
+    // World Slash clears a huge corridor of voxel cubes in a single MSG_BLOCKS_BATCH packet
+    const wsPickup = getArenaData().pickups.find((p) => p.kind === PickupKind.WorldSlash)!;
+    sim.server.teleportActor(attacker.id, wsPickup.x, wsPickup.y - 0.5, wsPickup.z);
+    sendState(attacker.conn, wsPickup.x, wsPickup.y - 0.5, wsPickup.z);
+    sim.tick();
+    expect(sim.server.getActor(attacker.id)?.hasWorldSlash).toBe(true);
+
+    const beforeWsBatches = viewer.sink.of(MSG_BLOCKS_BATCH, decodeBlocksBatch).length;
+    sim.server.teleportActor(attacker.id, -50, 0, 20);
+    sendState(attacker.conn, -50, 0, 20);
+    sim.advance(ATTACK_SPECS[AttackKind.WorldSlash].cooldownMs + 50);
+    sendAttack(attacker.conn, AttackKind.WorldSlash, [-50, 1.5, 20], [1, 0, 0], 1);
+    const batchesAfterWs = viewer.sink.of(MSG_BLOCKS_BATCH, decodeBlocksBatch).slice(beforeWsBatches);
+    expect(batchesAfterWs.length).toBe(1);
+    expect(batchesAfterWs[0].filter((u) => u.broken).length).toBeGreaterThanOrEqual(15);
   });
 
   it('keeps >= MIN_POPULATED_ACTORS with Holo-Bots and despawns them as humans join', () => {

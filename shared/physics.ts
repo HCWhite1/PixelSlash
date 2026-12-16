@@ -229,9 +229,8 @@ export function stepPlayerPhysics(
   }
 
   if (input.jumpPressed) {
-    state.jumpBufferTimer = 0.12;
+    state.jumpBufferTimer = 0.14;
   }
-  const orbInputPressed = input.jumpPressed || input.dashPressed || state.jumpBufferTimer > 0;
 
   // Forward & right vectors (yaw=0 looks toward -Z)
   const sinY = Math.sin(state.yaw);
@@ -552,11 +551,13 @@ export function stepPlayerPhysics(
   }
 
   // Intangible Geometry-Dash style aerial orbs
-  if (!state.grounded) {
+  if (!state.grounded && state.wallrunSide === 0 && !events.jumped && !events.wallKick) {
     const orb = checkAirOrbs({ x: state.pos.x, y: state.pos.y + 0.9, z: state.pos.z }, PLAYER_RADIUS);
     if (orb) {
       events.nearAirOrb = orb.kind;
       const canTrigger = orb.id !== state.lastAirOrbId || state.airOrbCooldown <= 0;
+      const orbInputPressed =
+        input.jumpPressed || input.dashPressed || (state.jumpBufferTimer > 0 && state.vel.y < 10.5);
       const distCenterSq =
         (state.pos.x - orb.x) * (state.pos.x - orb.x) +
         (state.pos.y + 0.9 - orb.y) * (state.pos.y + 0.9 - orb.y) +

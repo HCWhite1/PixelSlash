@@ -3,6 +3,7 @@ import { getArenaData } from '../shared/arena.js';
 import {
   ATTACK_SPECS,
   computeAttackDamage,
+  computeBlockDamage,
   computeMomentumScale,
   evaluateDestructibleHits,
   evaluateFlashWaveCapsule,
@@ -48,13 +49,16 @@ describe('combat: specs & damage', () => {
     expect(computeAttackDamage(AttackKind.Slash3, 30)).toBeGreaterThan(computeAttackDamage(AttackKind.Slash3, 10));
   });
 
-  it('charge scales FlashWave & FlashSlam but not slashes; charge is clamped', () => {
+  it('charge scales FlashWave & FlashSlam sharply vs tap/barely-charged; charge is clamped', () => {
     const w0 = computeAttackDamage(AttackKind.FlashWave, 0, 0);
+    const wLight = computeAttackDamage(AttackKind.FlashWave, 0, 0.2);
     const w1 = computeAttackDamage(AttackKind.FlashWave, 0, 1);
-    expect(w0).toBe(28);
-    expect(w1).toBe(Math.round(28 * 2.05));
+    expect(w0).toBe(14);
+    expect(wLight).toBeLessThan(25);
+    expect(w1).toBe(78);
     expect(computeAttackDamage(AttackKind.FlashWave, 0, 5)).toBe(w1);
-    expect(computeAttackDamage(AttackKind.FlashSlam, 0, 1)).toBe(Math.round(42 * 1.75));
+    expect(computeAttackDamage(AttackKind.FlashSlam, 0, 0)).toBe(24);
+    expect(computeAttackDamage(AttackKind.FlashSlam, 0, 1)).toBe(84);
     expect(computeAttackDamage(AttackKind.Slash2, 0, 1)).toBe(computeAttackDamage(AttackKind.Slash2, 0, 0));
   });
 });
@@ -212,5 +216,26 @@ describe('combat: destructible hits', () => {
     const all = new Uint8Array(arena.destructibles.length).fill(1);
     const center = { x: core0.x, y: core0.y, z: core0.z };
     expect(evaluateDestructibleHits(AttackKind.FlashNova, center, fwd, 1, 50, arena, all)).toEqual([]);
+  });
+
+  it('scales block damage (M1 small < charged RMB heavy < World Slash obliteration) and carves wide swath', () => {
+    const m1Dmg = computeBlockDamage(AttackKind.Slash1, 0);
+    const waveTapDmg = computeBlockDamage(AttackKind.FlashWave, 0);
+    const waveChargedDmg = computeBlockDamage(AttackKind.FlashWave, 1);
+    const worldDmg = computeBlockDamage(AttackKind.WorldSlash, 1);
+    expect(m1Dmg).toBeLessThan(waveChargedDmg);
+    expect(waveTapDmg).toBeLessThan(waveChargedDmg);
+    expect(waveChargedDmg).toBeLessThan(worldDmg);
+
+    const worldHits = evaluateDestructibleHits(
+      AttackKind.WorldSlash,
+      { x: -50, y: 1.5, z: -20 },
+      { x: 1, y: 0, z: 0 },
+      1,
+      0,
+      arena,
+      mask()
+    );
+    expect(worldHits.length).toBeGreaterThanOrEqual(15);
   });
 });

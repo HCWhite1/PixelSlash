@@ -45,11 +45,12 @@ describe('arena: data integrity', () => {
   });
 
   it('has the expected building blocks', () => {
-    expect(arena.solids.length).toBeGreaterThan(40);
+    expect(arena.solids.length).toBeGreaterThanOrEqual(30);
     expect(arena.ramps.length).toBeGreaterThanOrEqual(12);
     expect(arena.jumpPads.length).toBeGreaterThanOrEqual(4);
     expect(arena.spawns).toHaveLength(12);
-    expect(arena.destructibles.length).toBeGreaterThan(100);
+    expect(arena.destructibles.length).toBeGreaterThan(250);
+    expect(arena.destructibles.filter((d) => d.kind === 'wall').length).toBeGreaterThan(100);
     expect(arena.destructibles.length).toBeLessThan(256 * 256);
   });
 
@@ -186,13 +187,13 @@ describe('arena: ramps', () => {
 });
 
 describe('arena: collisions', () => {
-  it('pushes a player out of a solid pillar along the shallowest axis', () => {
-    const pillar = arena.solids.find((s) => s.kind === 'pillar')!;
-    const pos = { x: pillar.x + pillar.hx + PLAYER_RADIUS - 0.2, y: 0, z: pillar.z };
+  it('pushes a player out of a solid wallrun panel along the shallowest axis', () => {
+    const panel = arena.solids.find((s) => s.kind === 'wallrun')!;
+    const pos = { x: panel.x + panel.hx + PLAYER_RADIUS - 0.2, y: panel.y, z: panel.z };
     const vel = { x: -5, y: 0, z: 0 };
     resolvePlayerCollisions(pos, vel, PLAYER_RADIUS, PLAYER_HEIGHT);
-    expect(pos.x).toBeGreaterThanOrEqual(pillar.x + pillar.hx + PLAYER_RADIUS - 1e-6);
-    expect(pos.z).toBeCloseTo(pillar.z, 6);
+    expect(pos.x).toBeGreaterThanOrEqual(panel.x + panel.hx + PLAYER_RADIUS - 1e-6);
+    expect(pos.z).toBeCloseTo(panel.z, 6);
     expect(vel.x).toBe(0);
   });
 
@@ -215,7 +216,12 @@ describe('arena: collisions', () => {
   });
 
   it('unbroken destructibles collide; broken ones are passable', () => {
-    const crateIdx = arena.destructibles.findIndex((d) => d.kind === 'crate' && d.y < 1.5);
+    const crateIdx = arena.destructibles.findIndex(
+      (d) =>
+        d.kind === 'crate' &&
+        d.y < 1.5 &&
+        !arena.destructibles.some((o) => o.id !== d.id && Math.abs(o.x - d.x) < 1.5 && Math.abs(o.z - d.z) < 1.5)
+    );
     const crate = arena.destructibles[crateIdx];
     const mask = new Uint8Array(arena.destructibles.length);
 
@@ -282,12 +288,19 @@ describe('arena: jump pads & bounds', () => {
     expect(floorHit!.y).toBeCloseTo(0, 4);
     expect(floorHit!.ny).toBeCloseTo(1, 4);
 
-    // Inner wallrun billboard at x in [-21.5, -20.1], z in [-28, -12]
-    const wallHit = raycastArenaSurface({ x: -15, y: 4, z: -20 }, { x: -1, y: 0, z: 0 }, 15);
+    // Outer giant billboard at x in [-55.5, -53.8], z in [-22, 22] -> static solid (destructibleId === -1)
+    const wallHit = raycastArenaSurface({ x: -46, y: 5, z: 0 }, { x: -1, y: 0, z: 0 }, 15);
     expect(wallHit).not.toBeNull();
     expect(wallHit!.destructibleId).toBe(-1);
-    expect(wallHit!.x).toBeCloseTo(-20.1, 3);
+    expect(wallHit!.x).toBeCloseTo(-53.8, 3);
     expect(wallHit!.nx).toBeCloseTo(1, 4);
+
+    // Inner carvable neon voxel wall at x in [-21.5, -20.1], z in [-24.5, -14.7] -> destructible
+    const voxelWallHit = raycastArenaSurface({ x: -15, y: 4, z: -20 }, { x: -1, y: 0, z: 0 }, 15);
+    expect(voxelWallHit).not.toBeNull();
+    expect(voxelWallHit!.destructibleId).toBeGreaterThanOrEqual(0);
+    expect(voxelWallHit!.x).toBeCloseTo(-20.1, 3);
+    expect(voxelWallHit!.nx).toBeCloseTo(1, 4);
 
     // Ramp check
     const r = arena.ramps[0];
@@ -308,15 +321,48 @@ describe('arena: jump pads & bounds', () => {
     expect(hit2?.destructibleId ?? -1).not.toBe(crate.id);
   });
 
-  it('includes World Slash + Shield pickups and Geometry Dash air orbs', () => {
+  it('includes World Slash + Shield pickups and generous Geometry Dash air orbs', () => {
     expect(arena.pickups.length).toBeGreaterThanOrEqual(5);
     expect(arena.pickups.filter((p) => p.kind === 0)).toHaveLength(1);
     expect(arena.pickups.filter((p) => p.kind === 1).length).toBeGreaterThanOrEqual(4);
     expect(arena.airOrbs.length).toBeGreaterThanOrEqual(16);
+    for (const o of arena.airOrbs) {
+      expect(o.radius).toBeGreaterThanOrEqual(5.0);
+    }
 
     const orb0 = arena.airOrbs[0];
     expect(checkAirOrbs({ x: orb0.x, y: orb0.y, z: orb0.z })).toBe(orb0);
     expect(checkAirOrbs({ x: orb0.x, y: orb0.y + 40, z: orb0.z })).toBeNull();
+  });
+
+  it('zero destructible blocks intersect any ramp AABB', () => {
+    for (const d of arena.destructibles) {
+      for (const r of arena.ramps) {
+        const horizOverlap = Math.abs(d.x - r.x) < d.hx + r.hx && Math.abs(d.z - r.z) < d.hz + r.hz;
+        const vertOverlap = d.y - d.hy < r.highY && d.y + d.hy > r.lowY;
+        expect(horizOverlap && vertOverlap, `destructible #${d.id} overlaps ramp #${r.id}`).toBe(false);
+      }
+    }
+  });
+
+  it('detects wallrun contact on intact inner voxel walls and loses contact once carved away', () => {
+    const pos = { x: -19.65, y: 3.0, z: -15.5 };
+    const vel = { x: 0, y: 0, z: -10 };
+    const mask = new Uint8Array(arena.destructibles.length);
+
+    const intact = resolvePlayerCollisions(pos, vel, PLAYER_RADIUS, PLAYER_HEIGHT, mask);
+    expect(intact.hasWallContact).toBe(true);
+    expect(intact.wallNormalX).toBe(1);
+    expect(intact.wallPreferred).toBe(true);
+
+    // Break nearby inner wall cubes around x=-20.8, z=-15.5 (away from z=-20.8 perpendicular intersection)
+    for (const d of arena.destructibles) {
+      if (d.kind === 'wall' && Math.abs(d.x - -20.8) < 1 && Math.abs(d.z - -15.5) < 3) {
+        mask[d.id] = 1;
+      }
+    }
+    const carved = resolvePlayerCollisions({ ...pos }, { ...vel }, PLAYER_RADIUS, PLAYER_HEIGHT, mask);
+    expect(carved.hasWallContact).toBe(false);
   });
 
   it('all solids, destructibles, and ramps have strictly positive half-extents', () => {

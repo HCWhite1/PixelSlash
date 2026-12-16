@@ -357,7 +357,7 @@ export function getCityGroundTexture(): THREE.CanvasTexture {
 // Destructible block textures
 // ---------------------------------------------------------------------------
 
-export type DestructibleTexKind = 'crate' | 'glass' | 'pillar' | 'bridge' | 'core';
+export type DestructibleTexKind = 'crate' | 'glass' | 'pillar' | 'bridge' | 'core' | 'wall';
 
 function drawCrate(ctx: CanvasRenderingContext2D, w: number, h: number): void {
   const rnd = mulberry32(31);
@@ -519,6 +519,33 @@ function drawCore(ctx: CanvasRenderingContext2D, w: number, h: number): void {
   }
 }
 
+function drawWall(ctx: CanvasRenderingContext2D, w: number, h: number): void {
+  const rnd = mulberry32(4242);
+  px(ctx, 0, 0, '#18213d', w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const r = rnd();
+      if (r < 0.16) px(ctx, x, y, '#10172b');
+      else if (r > 0.86) px(ctx, x, y, '#243159');
+    }
+  }
+  // horizontal armor panel seams
+  px(ctx, 0, 10, '#090d1a', w, 1);
+  px(ctx, 0, 11, '#2f3f70', w, 1);
+  px(ctx, 0, 21, '#090d1a', w, 1);
+  px(ctx, 0, 22, '#2f3f70', w, 1);
+  // subtle pixel chevron glint
+  for (let i = 0; i < 6; i++) {
+    px(ctx, 8 + i, 16 - Math.abs(i - 2), '#66cfff');
+    px(ctx, 18 + i, 16 - Math.abs(i - 2), '#66cfff');
+  }
+  // crisp cyber-armor bevel border
+  px(ctx, 0, 0, '#9beeff', w, 1);
+  px(ctx, 0, h - 1, '#39629c', w, 1);
+  px(ctx, 0, 0, '#78bfff', 1, h);
+  px(ctx, w - 1, 0, '#39629c', 1, h);
+}
+
 export function getDestructibleTexture(kind: DestructibleTexKind): THREE.CanvasTexture {
   switch (kind) {
     case 'crate':
@@ -531,6 +558,8 @@ export function getDestructibleTexture(kind: DestructibleTexKind): THREE.CanvasT
       return makeTexture(32, 32, drawPillar, true, 'd:pillar');
     case 'core':
       return makeTexture(32, 32, drawCore, true, 'd:core');
+    case 'wall':
+      return makeTexture(32, 32, drawWall, true, 'd:wall');
   }
 }
 

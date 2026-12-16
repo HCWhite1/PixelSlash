@@ -3,6 +3,7 @@ import { CURSOR_COLORS, FLAG_BOT, FLAG_GROUNDED, FLAG_SLIDING, MAX_NAME_LENGTH }
 import {
   MSG_ATTACK,
   MSG_ATTACK_FX,
+  MSG_BLOCKS_BATCH,
   MSG_BLOCK_UPDATE,
   MSG_DESTRUCTIBLES_FULL,
   MSG_HIT,
@@ -23,6 +24,7 @@ import {
   clampI16,
   decodeAttackFx,
   decodeBlockUpdate,
+  decodeBlocksBatch,
   decodeClientAttack,
   decodeClientState,
   decodeDestructiblesFull,
@@ -39,6 +41,7 @@ import {
   decodeWelcome,
   encodeAttackFx,
   encodeBlockUpdate,
+  encodeBlocksBatch,
   encodeClientAttack,
   encodeClientState,
   encodeDestructiblesFull,
@@ -296,6 +299,26 @@ describe('protocol: server -> client roundtrips', () => {
     expect(upd[0]).toBe(MSG_PICKUP_UPDATE);
     expect(decodePickupUpdate(upd)).toEqual({ pickupId: 3, active: false });
   });
+
+  it('BLOCKS_BATCH', () => {
+    const updates = [
+      { blockId: 0, hp: 0, broken: true, regenPct: 0 },
+      { blockId: 420, hp: 33, broken: false, regenPct: 0.5 },
+      { blockId: 711, hp: 55, broken: false, regenPct: 1 },
+    ];
+    const buf = encodeBlocksBatch(updates);
+    expect(buf[0]).toBe(MSG_BLOCKS_BATCH);
+    expect(buf.byteLength).toBe(3 + updates.length * 5);
+    const decoded = decodeBlocksBatch(buf)!;
+    expect(decoded).toHaveLength(3);
+    expect(decoded[0]).toEqual(updates[0]);
+    expect(decoded[1].blockId).toBe(420);
+    expect(decoded[1].hp).toBe(33);
+    expect(decoded[1].broken).toBe(false);
+    expect(Math.abs(decoded[1].regenPct - 0.5)).toBeLessThanOrEqual(1 / 255);
+    expect(decoded[2]).toEqual(updates[2]);
+    expect(decodeBlocksBatch(encodeBlocksBatch([]))).toEqual([]);
+  });
 });
 
 describe('protocol: snapshots', () => {
@@ -429,6 +452,7 @@ describe('protocol: robustness', () => {
     ['destructiblesFull', decodeDestructiblesFull],
     ['pickupUpdate', decodePickupUpdate],
     ['pickupsFull', decodePickupsFull],
+    ['blocksBatch', decodeBlocksBatch],
   ];
 
   const valid: [string, Uint8Array][] = [
@@ -465,6 +489,7 @@ describe('protocol: robustness', () => {
     ['destructiblesFull', encodeDestructiblesFull([{ hp: 1, broken: false }, { hp: 0, broken: true }])],
     ['pickupUpdate', encodePickupUpdate({ pickupId: 2, active: true })],
     ['pickupsFull', encodePickupsFull([true, false, true])],
+    ['blocksBatch', encodeBlocksBatch([{ blockId: 1, hp: 0, broken: true, regenPct: 0 }, { blockId: 9, hp: 30, broken: false, regenPct: 0.5 }])],
   ];
 
   it('every decoder returns null for an empty buffer and for the wrong message type', () => {
@@ -502,6 +527,7 @@ describe('protocol: robustness', () => {
       MSG_HIT,
       MSG_KILL,
       MSG_BLOCK_UPDATE,
+      MSG_BLOCKS_BATCH,
       MSG_DESTRUCTIBLES_FULL,
       MSG_PONG,
     ];

@@ -195,24 +195,36 @@ export class AudioManager {
     this.playTone('triangle', 880, 1320, 0.15, 0.12, 0.12);
   }
 
-  public playHit(killed: boolean): void {
+  public playHit(killed: boolean, damage = 24): void {
     const ctx = this.readySfx();
     if (!ctx) return;
-    // Ultra-crisp hitmarker chirp
-    this.playTone('triangle', 1450, 920, 0.055, 0.22, 0);
-    this.playTone('square', 2100, 1600, 0.04, 0.12, 0.01);
+    const heavy = damage >= 50;
+    // Ultra-crisp hitmarker tick + optional heavy body thump
+    this.playTone('triangle', 1650, 1050, 0.06, heavy ? 0.36 : 0.32, 0);
+    this.playTone('square', 2400, 1750, 0.045, heavy ? 0.22 : 0.18, 0.008);
+    if (heavy) {
+      this.playTone('sine', 220, 90, 0.1, 0.24, 0);
+    }
     if (killed) {
-      this.playTone('sine', 140, 52, 0.16, 0.28, 0);
-      this.playTone('square', 880, 1320, 0.09, 0.15, 0.03);
-      this.playTone('triangle', 1320, 1760, 0.14, 0.16, 0.08);
+      // Crunchy sub-drop + double high chime for unmistakable kill confirm
+      this.playTone('sine', 180, 48, 0.22, 0.38, 0);
+      this.playTone('square', 1046.5, 1046.5, 0.08, 0.22, 0.02); // C6
+      this.playTone('triangle', 1318.51, 1760, 0.18, 0.24, 0.065); // E6 shimmer
     }
   }
 
-  public playDamaged(): void {
+  public playDamaged(damage = 25, shielded = false): void {
     const ctx = this.readySfx();
     if (!ctx) return;
-    this.playTone('sawtooth', 175, 62, 0.19, 0.26, 0);
-    this.playNoiseBurst(0.15, 950, 220, 0.25, 'lowpass', 1.0);
+    const scale = 0.85 + Math.min(0.45, damage / 100);
+    // Heavy visceral impact thump + armor crunch
+    this.playTone('sine', 155, 42, 0.22, Math.min(0.48, 0.42 * scale), 0);
+    this.playTone('sawtooth', 240, 68, 0.2, Math.min(0.38, 0.32 * scale), 0);
+    this.playNoiseBurst(0.18, 1150, 240, Math.min(0.42, 0.36 * scale), 'lowpass', 1.1);
+    if (shielded) {
+      this.playTone('triangle', 1200, 420, 0.12, 0.22, 0.01);
+      this.playNoiseBurst(0.09, 2800, 1400, 0.16, 'bandpass', 2.2);
+    }
   }
 
   public playBlockBreak(isCore: boolean): void {
@@ -303,11 +315,12 @@ export class AudioManager {
   public playKillFanfare(): void {
     const ctx = this.readySfx();
     if (!ctx) return;
-    // Fast retro-cyber C5 -> E5 -> G5 -> C6 stinger
-    this.playTone('square', 523.25, 523.25, 0.065, 0.11, 0.0);
-    this.playTone('square', 659.25, 659.25, 0.065, 0.11, 0.055);
-    this.playTone('square', 783.99, 783.99, 0.075, 0.12, 0.11);
-    this.playTone('triangle', 1046.5, 1046.5, 0.18, 0.16, 0.165);
+    // Crisp, punchy retro-cyber C5 -> E5 -> G5 -> C6 chord stinger cutting above BGM
+    this.playTone('square', 523.25, 523.25, 0.08, 0.22, 0.0);
+    this.playTone('square', 659.25, 659.25, 0.08, 0.22, 0.05);
+    this.playTone('square', 783.99, 783.99, 0.09, 0.24, 0.1);
+    this.playTone('triangle', 1046.5, 1046.5, 0.24, 0.28, 0.15);
+    this.playTone('triangle', 1567.98, 1567.98, 0.2, 0.18, 0.16);
   }
 
   public playRespawn(): void {

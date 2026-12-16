@@ -7,7 +7,7 @@
  * The "brain" only thinks every ~0.2s; per-tick work is a couple of physics
  * substeps per bot (a few microseconds each).
  */
-import { getArenaData } from '../shared/arena.js';
+import { forEachDestructibleInXZ, getArenaData } from '../shared/arena.js';
 import {
   AttackKind,
   BASE_SPEED,
@@ -109,66 +109,106 @@ export function pickBotIdentity(
   return { name, colorIndex };
 }
 
+function segmentIntersectsAABB(
+  ax: number,
+  ay: number,
+  az: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  bx: number,
+  by: number,
+  bz: number,
+  hx: number,
+  hy: number,
+  hz: number
+): boolean {
+  let tMin = 0;
+  let tMax = 1;
+  if (Math.abs(dx) < 1e-9) {
+    if (ax < bx - hx || ax > bx + hx) return false;
+  } else {
+    let t1 = (bx - hx - ax) / dx;
+    let t2 = (bx + hx - ax) / dx;
+    if (t1 > t2) {
+      const t = t1;
+      t1 = t2;
+      t2 = t;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+  if (Math.abs(dy) < 1e-9) {
+    if (ay < by - hy || ay > by + hy) return false;
+  } else {
+    let t1 = (by - hy - ay) / dy;
+    let t2 = (by + hy - ay) / dy;
+    if (t1 > t2) {
+      const t = t1;
+      t1 = t2;
+      t2 = t;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+  if (Math.abs(dz) < 1e-9) {
+    if (az < bz - hz || az > bz + hz) return false;
+  } else {
+    let t1 = (bz - hz - az) / dz;
+    let t2 = (bz + hz - az) / dz;
+    if (t1 > t2) {
+      const t = t1;
+      t1 = t2;
+      t2 = t;
+    }
+    if (t1 > tMin) tMin = t1;
+    if (t2 < tMax) tMax = t2;
+    if (tMin > tMax) return false;
+  }
+  return true;
+}
+
 /**
- * Segment vs. static solids (floor excluded) line-of-sight test. Slab method,
- * no allocation; ~70 boxes so it's cheap enough for per-hit validation.
+ * Segment vs. static solids (floor excluded) and optional intact voxel walls/pillars LOS test.
  */
-export function lineOfSightClear(ax: number, ay: number, az: number, bx: number, by: number, bz: number): boolean {
-  const solids = getArenaData().solids;
+export function lineOfSightClear(
+  ax: number,
+  ay: number,
+  az: number,
+  bx: number,
+  by: number,
+  bz: number,
+  brokenMask?: Uint8Array | readonly boolean[]
+): boolean {
+  const arena = getArenaData();
+  const solids = arena.solids;
   const dx = bx - ax;
   const dy = by - ay;
   const dz = bz - az;
   for (let i = 0; i < solids.length; i++) {
     const b = solids[i];
     if (b.kind === 'floor') continue;
-    let tMin = 0;
-    let tMax = 1;
-    // X slab
-    if (Math.abs(dx) < 1e-9) {
-      if (ax < b.x - b.hx || ax > b.x + b.hx) continue;
-    } else {
-      let t1 = (b.x - b.hx - ax) / dx;
-      let t2 = (b.x + b.hx - ax) / dx;
-      if (t1 > t2) {
-        const t = t1;
-        t1 = t2;
-        t2 = t;
-      }
-      if (t1 > tMin) tMin = t1;
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) continue;
+    if (segmentIntersectsAABB(ax, ay, az, dx, dy, dz, b.x, b.y, b.z, b.hx, b.hy, b.hz)) {
+      return false;
     }
-    // Y slab
-    if (Math.abs(dy) < 1e-9) {
-      if (ay < b.y - b.hy || ay > b.y + b.hy) continue;
-    } else {
-      let t1 = (b.y - b.hy - ay) / dy;
-      let t2 = (b.y + b.hy - ay) / dy;
-      if (t1 > t2) {
-        const t = t1;
-        t1 = t2;
-        t2 = t;
+  }
+  if (brokenMask) {
+    let blocked = false;
+    const minX = Math.min(ax, bx) - 1.5;
+    const maxX = Math.max(ax, bx) + 1.5;
+    const minZ = Math.min(az, bz) - 1.5;
+    const maxZ = Math.max(az, bz) + 1.5;
+    forEachDestructibleInXZ(arena, minX, maxX, minZ, maxZ, (id) => {
+      if (blocked || brokenMask[id]) return;
+      const d = arena.destructibles[id];
+      if (d.kind !== 'wall' && d.kind !== 'pillar') return;
+      if (segmentIntersectsAABB(ax, ay, az, dx, dy, dz, d.x, d.y, d.z, d.hx, d.hy, d.hz)) {
+        blocked = true;
       }
-      if (t1 > tMin) tMin = t1;
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) continue;
-    }
-    // Z slab
-    if (Math.abs(dz) < 1e-9) {
-      if (az < b.z - b.hz || az > b.z + b.hz) continue;
-    } else {
-      let t1 = (b.z - b.hz - az) / dz;
-      let t2 = (b.z + b.hz - az) / dz;
-      if (t1 > t2) {
-        const t = t1;
-        t1 = t2;
-        t2 = t;
-      }
-      if (t1 > tMin) tMin = t1;
-      if (t2 < tMax) tMax = t2;
-      if (tMin > tMax) continue;
-    }
-    return false;
+    });
+    if (blocked) return false;
   }
   return true;
 }
@@ -349,7 +389,7 @@ export class BotController {
       brain.thinkTimer -= dtS;
       if (brain.thinkTimer <= 0) {
         brain.thinkTimer = THINK_INTERVAL_S * (0.75 + this.random() * 0.5);
-        this.think(brain, nowMs, actors);
+        this.think(brain, nowMs, actors, brokenMask);
       }
       this.steer(brain, dtS);
 
@@ -400,7 +440,7 @@ export class BotController {
     }
   }
 
-  private think(brain: BotBrain, nowMs: number, actors: readonly BotTargetView[]): void {
+  private think(brain: BotBrain, nowMs: number, actors: readonly BotTargetView[], brokenMask: Uint8Array): void {
     const body = brain.body;
     const m = brain.motion;
     const rnd = this.random;
@@ -416,7 +456,7 @@ export class BotController {
       const dz = a.z - body.z;
       let score = Math.sqrt(dx * dx + dz * dz) + Math.abs(dy) * 1.5;
       if (!a.isBot) score *= 0.75;
-      if (score < 40 && !lineOfSightClear(body.x, body.y + 1.4, body.z, a.x, a.y + 1.0, a.z)) score *= 1.8;
+      if (score < 40 && !lineOfSightClear(body.x, body.y + 1.4, body.z, a.x, a.y + 1.0, a.z, brokenMask)) score *= 1.8;
       if (a.id === brain.targetId) score *= 0.85; // stickiness
       if (score < bestScore) {
         bestScore = score;
@@ -494,7 +534,7 @@ export class BotController {
 
     // --- Attacks (only with a clear line of sight)
     if (!best || dist > WAVE_MAX_RANGE) return;
-    if (!lineOfSightClear(body.x, body.y + EYE_HEIGHT_STAND, body.z, best.x, best.y + 1.0, best.z)) return;
+    if (!lineOfSightClear(body.x, body.y + EYE_HEIGHT_STAND, body.z, best.x, best.y + 1.0, best.z, brokenMask)) return;
     const ox = body.x;
     const oy = body.y + EYE_HEIGHT_STAND;
     const oz = body.z;

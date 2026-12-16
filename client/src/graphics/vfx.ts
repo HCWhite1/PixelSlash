@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { ARENA_HALF_EXTENT, AttackKind, CORE_EXPLOSION_RADIUS } from '../../../shared/constants.js';
 import type { AttackVfxPayload } from '../types.js';
-import { getScorchCraterTexture, getShockRingTexture, getSlashScarTexture, getSlashTexture } from './pixelTextures.js';
+import { getShockRingTexture, getSlashTexture } from './pixelTextures.js';
 
 /**
  * Pooled combat / movement VFX. Everything is pre-allocated up front:
@@ -11,12 +11,9 @@ import { getScorchCraterTexture, getShockRingTexture, getSlashScarTexture, getSl
 const ARC_POOL = 14;
 const WAVE_POOL = 6;
 const SHOCK_POOL = 8;
-const VOXEL_POOL = 512;
+const VOXEL_POOL = 1024;
 const VOXEL_GRAVITY = 26;
-const SCAR_POOL = 48;
-const SCAR_LIFE = 11;
-const SCAR_OFFSET = 0.025;
-const FLAME_POOL = 384;
+const FLAME_POOL = 512;
 
 // ---- flame colour ramps (fresh -> dying) -------------------------------------------------------
 const FLAME_NORMAL = [1.0, 0.957, 0.659, 1.0, 0.482, 0.11, 1.0, 0.133, 0.267]; // #fff4a8 -> #ff7b1c -> #ff2244
@@ -51,33 +48,7 @@ export function voidFlameRamp(t: number, out: RGBOut): void {
   out.b = a[seg + 2] + (a[seg + 5] - a[seg + 2]) * k;
 }
 
-// scar heat ramp: [time, r, g, b]
-const SCAR_RAMP = [
-  0.0, 1.0, 1.0, 1.0,
-  0.08, 1.0, 0.93, 0.8, // white-hot
-  0.3, 1.0, 0.55, 0.15, // molten orange
-  0.65, 0.5, 0.12, 0.05, // dim ember red
-  1.0, 0.12, 0.08, 0.08, // dark char
-];
-const scarTmp: RGBOut = { r: 1, g: 1, b: 1 };
 const flameTmp: RGBOut = { r: 1, g: 1, b: 1 };
-
-function scarRamp(t: number, out: RGBOut): void {
-  const n = SCAR_RAMP.length / 4;
-  for (let i = 1; i < n; i++) {
-    const t1 = SCAR_RAMP[i * 4];
-    if (t <= t1 || i === n - 1) {
-      const t0 = SCAR_RAMP[(i - 1) * 4];
-      const k = Math.max(0, Math.min(1, (t - t0) / (t1 - t0)));
-      const a = (i - 1) * 4;
-      const b = i * 4;
-      out.r = SCAR_RAMP[a + 1] + (SCAR_RAMP[b + 1] - SCAR_RAMP[a + 1]) * k;
-      out.g = SCAR_RAMP[a + 2] + (SCAR_RAMP[b + 2] - SCAR_RAMP[a + 2]) * k;
-      out.b = SCAR_RAMP[a + 3] + (SCAR_RAMP[b + 3] - SCAR_RAMP[a + 3]) * k;
-      return;
-    }
-  }
-}
 
 function easeOutCubic(t: number): number {
   const u = 1 - t;
@@ -257,18 +228,6 @@ export class VfxSystem {
   private voxDirty = false;
   private voxColDirty = false;
 
-  // ---- surface scars / scorch craters
-  private readonly scarGeo = new THREE.PlaneGeometry(1, 1);
-  private readonly scarMesh: THREE.Mesh[] = [];
-  private readonly scarMat: THREE.MeshBasicMaterial[] = [];
-  private readonly scarLife = new Float32Array(SCAR_POOL);
-  private readonly scarSeed = new Float32Array(SCAR_POOL);
-  private readonly scarScale = new Float32Array(SCAR_POOL);
-  private readonly scarHot = new Float32Array(SCAR_POOL * 3);
-  private scarHead = 0;
-  private scarTexSlash: THREE.CanvasTexture | null = null;
-  private scarTexCrater: THREE.CanvasTexture | null = null;
-
   // ---- 3D pixel flames (instanced, additive)
   private readonly flames: THREE.InstancedMesh;
   private readonly fpx = new Float32Array(FLAME_POOL);
@@ -418,29 +377,6 @@ export class VfxSystem {
     }
     this.voxels.instanceColor?.setUsage(THREE.DynamicDrawUsage);
     this.root.add(this.voxels);
-
-    // surface scar decals
-    this.scarTexSlash = getSlashScarTexture();
-    this.scarTexCrater = getScorchCraterTexture();
-    for (let i = 0; i < SCAR_POOL; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        map: this.scarTexSlash,
-        transparent: true,
-        depthWrite: false,
-        fog: true,
-        opacity: 0,
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -2,
-      });
-      const m = new THREE.Mesh(this.scarGeo, mat);
-      m.visible = false;
-      m.frustumCulled = false;
-      m.renderOrder = 1;
-      this.root.add(m);
-      this.scarMesh.push(m);
-      this.scarMat.push(mat);
-    }
 
     // pooled 3D pixel flames
     const fm = new THREE.MeshBasicMaterial({
@@ -885,9 +821,19 @@ export class VfxSystem {
     }
   }
 
-  spawnBlockBreak(x: number, y: number, z: number, hx: number, hy: number, hz: number, colorHex: number, isCore: boolean): void {
+  spawnBlockBreak(
+    x: number,
+    y: number,
+    z: number,
+    hx: number,
+    hy: number,
+    hz: number,
+    colorHex: number,
+    isCore: boolean,
+    lightweight = false
+  ): void {
     const vol = hx * hy * hz * 8;
-    const n = Math.max(8, Math.min(30, Math.round(vol * 4 + 8)));
+    const n = lightweight ? 4 : Math.max(8, Math.min(30, Math.round(vol * 4 + 8)));
     this.col.setHex(colorHex);
     const br = this.col.r;
     const bg = this.col.g;
@@ -909,8 +855,8 @@ export class VfxSystem {
         (dx / dl) * sp,
         (dy / dl) * sp + 3 + Math.random() * 4,
         (dz / dl) * sp,
-        0.8 + Math.random() * 0.8,
-        0.16 + Math.random() * 0.2,
+        lightweight ? 0.55 + Math.random() * 0.45 : 0.8 + Math.random() * 0.8,
+        lightweight ? 0.18 + Math.random() * 0.22 : 0.16 + Math.random() * 0.2,
         br * tone,
         bg * tone,
         bb * tone
@@ -925,7 +871,7 @@ export class VfxSystem {
       this.spawnFlameBurst(x, y, z, 14, true);
       this.flameRing(x, Math.max(0.2, y - hy * 0.5), z, 22, 10, false);
     } else {
-      this.burst(x, y, z, 6, 4, 2, 0xffffff, 0.35, 0.1);
+      this.burst(x, y, z, lightweight ? 2 : 6, 4, 2, 0xffffff, 0.35, 0.1);
     }
   }
 
@@ -1006,8 +952,8 @@ export class VfxSystem {
   // -------------------------------------------------------------------------
 
   /**
-   * Stamps a glowing slash scar (or, for FlashSlam / FlashNova, a larger scorch crater) flat against a
-   * surface. Offset +0.025 along the normal (plus polygonOffset) so it never z-fights.
+   * 3D tumbling pixel rock/metal debris chips, neon sparks & embers on non-destructible surfaces
+   * (zero flat 2D PNG decal stickers). Scaled by attack strength.
    */
   spawnSurfaceScar(
     x: number,
@@ -1031,78 +977,72 @@ export class VfxSystem {
     nx /= nl;
     ny /= nl;
     nz /= nl;
+
+    const isWorld = kind === AttackKind.WorldSlash;
     const crater = kind === AttackKind.FlashSlam || kind === AttackKind.FlashNova;
+    const heavy = kind === AttackKind.FlashWave || kind === AttackKind.Slash3 || kind === AttackKind.Uppercut;
 
-    const i = this.scarHead;
-    this.scarHead = (this.scarHead + 1) % SCAR_POOL;
-    const mesh = this.scarMesh[i];
-    const mat = this.scarMat[i];
-    mat.map = crater ? this.scarTexCrater : this.scarTexSlash;
+    const chips = isWorld ? 40 : crater ? 26 : heavy ? 18 : 8;
+    const baseSize = isWorld ? 0.14 : crater ? 0.11 : heavy ? 0.095 : 0.07;
+    const sc = isWorld ? 6.0 : crater ? 4.4 : heavy ? 2.4 : 1.5;
 
-    this.v1.set(nx, ny, nz);
-    this.q.setFromUnitVectors(Z_AXIS, this.v1);
-    this.q2.setFromAxisAngle(Z_AXIS, Math.random() * Math.PI * 2);
-    this.q.multiply(this.q2);
-    mesh.quaternion.copy(this.q);
-    mesh.position.set(x + nx * SCAR_OFFSET, y + ny * SCAR_OFFSET, z + nz * SCAR_OFFSET);
+    this.col.setHex(colorHex);
+    const tintR = this.col.r;
+    const tintG = this.col.g;
+    const tintB = this.col.b;
 
-    let sc: number;
-    if (crater) sc = (kind === AttackKind.FlashSlam ? 5.4 : 4.6) + Math.random() * 0.6;
-    else if (kind === AttackKind.FlashWave) sc = 2.4 + Math.random() * 0.5;
-    else if (kind === AttackKind.Slash3) sc = 2.1 + Math.random() * 0.5;
-    else if (kind === AttackKind.Uppercut) sc = 1.9 + Math.random() * 0.4;
-    else if (kind === AttackKind.WorldSlash) sc = 7 + Math.random() * 1.5;
-    else sc = 1.5 + Math.random() * 0.6;
-    this.scarScale[i] = sc;
-    mesh.scale.setScalar(sc * 0.85);
-    this.scarLife[i] = SCAR_LIFE;
-    this.scarSeed[i] = Math.random() * 6.28;
-    this.col.setHex(colorHex).lerp(this.v1White, 0.7);
-    this.scarHot[i * 3] = this.col.r;
-    this.scarHot[i * 3 + 1] = this.col.g;
-    this.scarHot[i * 3 + 2] = this.col.b;
-    mat.color.setRGB(this.col.r, this.col.g, this.col.b);
-    mat.opacity = 1;
-    mesh.visible = true;
-
-    // debris chips sprayed off the surface
-    const chips = crater ? 16 : 8;
     for (let k = 0; k < chips; k++) {
-      const sp = (crater ? 6 : 3.5) * (0.4 + Math.random() * 0.9);
+      const sp = (isWorld ? 9.5 : crater ? 6.5 : heavy ? 5.0 : 3.5) * (0.45 + Math.random() * 0.9);
       const tx = (Math.random() - 0.5) * 2;
       const ty = (Math.random() - 0.5) * 2;
       const tz = (Math.random() - 0.5) * 2;
-      const hot = Math.random() < 0.35;
-      const tone = 0.15 + Math.random() * 0.2;
+      const rMode = Math.random();
+      const tone = 0.18 + Math.random() * 0.25;
+      let vr = tone;
+      let vg = tone * 0.8;
+      let vb = tone * 0.9;
+      if (isWorld && rMode < 0.55) {
+        vr = 1.1;
+        vg = 0.28;
+        vb = 1.65;
+      } else if (rMode < 0.35) {
+        vr = 2;
+        vg = 0.72;
+        vb = 0.14;
+      } else if (rMode < 0.62) {
+        vr = tintR * 1.4;
+        vg = tintG * 1.4;
+        vb = tintB * 1.4;
+      }
       this.spawnVoxel(
-        x + nx * 0.08 + tx * 0.06 * sc,
-        y + ny * 0.08 + ty * 0.06 * sc,
-        z + nz * 0.08 + tz * 0.06 * sc,
-        nx * sp * 0.9 + tx * sp * 0.6,
-        ny * sp * 0.9 + ty * sp * 0.4 + 2 + Math.random() * 2,
-        nz * sp * 0.9 + tz * sp * 0.6,
-        0.45 + Math.random() * 0.5,
-        0.07 + Math.random() * 0.09,
-        hot ? 2 : tone,
-        hot ? 0.7 : tone * 0.7,
-        hot ? 0.12 : tone * 0.6
+        x + nx * 0.08 + tx * 0.07 * sc,
+        y + ny * 0.08 + ty * 0.07 * sc,
+        z + nz * 0.08 + tz * 0.07 * sc,
+        nx * sp * 0.95 + tx * sp * 0.65,
+        ny * sp * 0.95 + ty * sp * 0.45 + 2.2 + Math.random() * 2.5,
+        nz * sp * 0.95 + tz * sp * 0.65,
+        0.48 + Math.random() * 0.52,
+        baseSize + Math.random() * 0.1,
+        vr,
+        vg,
+        vb
       );
     }
 
-    // rising embers
-    const flames = (crater ? 9 : 3) + (flameBoost ? 7 : 0);
-    const spread = (crater ? 0.22 : 0.18) * sc;
+    const flames = (isWorld ? 14 : crater ? 9 : heavy ? 5 : 3) + (flameBoost ? 6 : 0);
+    const spread = (crater ? 0.22 : 0.16) * sc;
     for (let k = 0; k < flames; k++) {
       this.spawnFlame(
         x + nx * 0.12 + (Math.random() - 0.5) * spread * 2,
         y + ny * 0.12 + (Math.random() - 0.5) * spread * 2,
         z + nz * 0.12 + (Math.random() - 0.5) * spread * 2,
-        nx * 1.2 + (Math.random() - 0.5) * 1.6,
-        1.8 + Math.random() * 3.4 + (flameBoost ? 1.5 : 0),
-        nz * 1.2 + (Math.random() - 0.5) * 1.6,
+        nx * 1.3 + (Math.random() - 0.5) * 1.8,
+        1.9 + Math.random() * 3.6 + (flameBoost ? 1.5 : 0),
+        nz * 1.3 + (Math.random() - 0.5) * 1.8,
         0.55 + Math.random() * 0.6,
         0.14 + Math.random() * 0.18,
-        plasma
+        plasma,
+        isWorld
       );
     }
   }
@@ -1195,14 +1135,33 @@ export class VfxSystem {
     this.burst(x, y + 0.3, z, 20, 4, 14, 0x39ffb0, 0.7, 0.12);
   }
 
-  spawnHit(x: number, y: number, z: number, colorHex: number, isKill: boolean): void {
+  spawnHit(x: number, y: number, z: number, colorHex: number, isKill: boolean, damage = 25): void {
     if (isKill) {
-      this.burst(x, y, z, 30, 11, 5, colorHex, 0.7, 0.16);
-      this.burst(x, y, z, 12, 8, 4, 0xffffff, 0.5, 0.12);
-      this.spawnShock(x, y, z, 3.4, 0.36, colorHex, true);
+      this.spawnShock(x, y, z, 4.8, 0.44, 0xff2a6d, true);
+      this.spawnShock(x, y, z, 3.2, 0.28, 0xffffff, false);
+      this.burst(x, y, z, 44, 15, 7, colorHex, 0.78, 0.17);
+      this.burst(x, y, z, 18, 11, 5, 0xffffff, 0.52, 0.13);
+      for (let k = 0; k < 12; k++) {
+        this.spawnVoxel(
+          x + (Math.random() - 0.5) * 0.6,
+          y + Math.random() * 0.5,
+          z + (Math.random() - 0.5) * 0.6,
+          (Math.random() - 0.5) * 4,
+          8 + Math.random() * 14,
+          (Math.random() - 0.5) * 4,
+          0.65 + Math.random() * 0.45,
+          0.14 + Math.random() * 0.1,
+          2,
+          1.45,
+          0.28
+        );
+      }
+      this.spawnFlameBurst(x, y, z, 16, false);
     } else {
-      this.burst(x, y, z, 10, 7, 2.5, colorHex, 0.4, 0.11);
-      this.burst(x, y, z, 4, 5, 2, 0xffffff, 0.3, 0.09);
+      const heavy = damage >= 50;
+      this.spawnShock(x, y, z, heavy ? 2.4 : 1.6, 0.22, heavy ? 0xffd23a : colorHex, false);
+      this.burst(x, y, z, heavy ? 24 : 16, heavy ? 10 : 7.5, 3, heavy ? 0xffd23a : colorHex, 0.44, 0.12);
+      this.burst(x, y, z, heavy ? 8 : 6, 6, 2.5, 0xffffff, 0.32, 0.09);
     }
   }
 
@@ -1422,39 +1381,9 @@ export class VfxSystem {
       this.voxColDirty = false;
     }
 
-    // ---- surface scars: white-hot -> molten orange -> dark char, then fade
+    // ---- 3D pixel flames
     this.flameTime += dt;
     const ft = this.flameTime;
-    for (let i = 0; i < SCAR_POOL; i++) {
-      const life = this.scarLife[i];
-      if (life <= 0) continue;
-      const nl = life - dt;
-      this.scarLife[i] = nl;
-      const mesh = this.scarMesh[i];
-      if (nl <= 0) {
-        mesh.visible = false;
-        this.scarMat[i].opacity = 0;
-        continue;
-      }
-      const t = 1 - nl / SCAR_LIFE;
-      scarRamp(t, scarTmp);
-      // the freshly-spawned hot tint (player colour) bleeds out in the first moments
-      const hotK = Math.max(0, 1 - t / 0.08);
-      let r = scarTmp.r + (this.scarHot[i * 3] - scarTmp.r) * hotK * 0.5;
-      let g = scarTmp.g + (this.scarHot[i * 3 + 1] - scarTmp.g) * hotK * 0.5;
-      let b = scarTmp.b + (this.scarHot[i * 3 + 2] - scarTmp.b) * hotK * 0.5;
-      if (t < 0.45) {
-        const fl = 1 + 0.16 * Math.sin(ft * 31 + this.scarSeed[i]) * (1 - t / 0.45);
-        r *= fl;
-        g *= fl;
-        b *= fl;
-      }
-      this.scarMat[i].color.setRGB(r, g, b);
-      this.scarMat[i].opacity = t > 0.82 ? Math.max(0, 1 - (t - 0.82) / 0.18) : 1;
-      if (t < 0.03) mesh.scale.setScalar(this.scarScale[i] * (0.85 + 0.15 * (t / 0.03)));
-    }
-
-    // ---- 3D pixel flames
     const fl = this.flames;
     let anyFlame = false;
     const damp = Math.exp(-1.6 * dt);
@@ -1521,8 +1450,6 @@ export class VfxSystem {
     for (const m of this.shDomeMat) m.dispose();
     (this.voxels.material as THREE.Material).dispose();
     this.voxels.dispose();
-    this.scarGeo.dispose();
-    for (const m of this.scarMat) m.dispose();
     (this.flames.material as THREE.Material).dispose();
     this.flames.dispose();
   }

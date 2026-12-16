@@ -16,6 +16,7 @@ import { getArenaData, type SpawnPoint, type Vec3Like } from '../shared/arena.js
 import {
   ATTACK_SPECS,
   computeAttackDamage,
+  computeBlockDamage,
   computeMomentumScale,
   evaluateDestructibleHits,
   evaluateFlashWaveCapsule,
@@ -74,6 +75,7 @@ import {
   decodePing,
   encodeAttackFx,
   encodeBlockUpdate,
+  encodeBlocksBatch,
   encodeDestructiblesFull,
   encodeHit,
   encodeKill,
@@ -84,6 +86,7 @@ import {
   encodeRosterRemove,
   encodeWelcome,
   writeSnapshot,
+  type BlockUpdateMsg,
   type SnapshotActorWrite,
 } from '../shared/protocol.js';
 import { BotController, lineOfSightClear, pickBotIdentity, type BotAttackRequest, type BotBody, type BotTargetView } from './bots.js';
@@ -409,6 +412,10 @@ export class PixelSlashServer {
   private readonly explosionQueue: Int32Array;
   private readonly explodedStamp: Uint32Array;
   private explosionGen = 0;
+  private readonly changedBlocks: Uint16Array;
+  private readonly changedStamp: Uint32Array;
+  private changedGen = 0;
+  private changedCount = 0;
 
   // Map pickups (World Slash + Shield +150 HP)
   private readonly pickupCount: number;
@@ -445,6 +452,8 @@ export class PixelSlashServer {
     this.regenQueue = new Int32Array(this.blockCount + 1);
     this.explosionQueue = new Int32Array(this.blockCount + 1);
     this.explodedStamp = new Uint32Array(this.blockCount);
+    this.changedBlocks = new Uint16Array(this.blockCount);
+    this.changedStamp = new Uint32Array(this.blockCount);
     for (let i = 0; i < this.blockCount; i++) this.blockHp[i] = arena.destructibles[i].maxHp;
 
     this.pickupCount = arena.pickups.length;
@@ -1021,7 +1030,7 @@ export class PixelSlashServer {
       const factor = this.evaluateTarget(t, kind, charge, speed, now);
       if (factor <= 0) continue;
       // No slashing through walls (except World Slash, which cleaves the entire arena!).
-      if (!isWorldSlash && !lineOfSightClear(ox, oy, oz, t.x, t.y + PLAYER_HEIGHT * 0.5, t.z)) continue;
+      if (!isWorldSlash && !lineOfSightClear(ox, oy, oz, t.x, t.y + PLAYER_HEIGHT * 0.5, t.z, this.blockBroken)) continue;
 
       const dmg = Math.max(1, Math.round(baseDamage * factor));
       // Knockback: radial for AoE, blend of swing direction and line-to-target otherwise.
@@ -1062,9 +1071,9 @@ export class PixelSlashServer {
       this.blockBroken
     );
     if (hits.length > 0) {
-      let blockDmg = spec.blockDamage * streakTier.damageMult;
-      if (kind === AttackKind.FlashWave || kind === AttackKind.FlashSlam) blockDmg *= 1 + charge * 0.5;
+      const blockDmg = computeBlockDamage(kind as AttackKind, charge, streakTier.damageMult);
       for (let i = 0; i < hits.length; i++) this.damageBlock(hits[i], blockDmg, attacker, now);
+      this.flushBlockUpdates();
     }
     return true;
   }
@@ -1250,14 +1259,58 @@ export class PixelSlashServer {
     }
   }
 
-  private broadcastBlock(id: number): void {
-    if (this.humanCount === 0) return;
-    const broken = this.blockBroken[id] !== 0;
-    const maxHp = getArenaData().destructibles[id].maxHp;
-    this.broadcast(
-      encodeBlockUpdate({ blockId: id, hp: this.blockHp[id], broken, regenPct: broken ? 0 : this.blockHp[id] / maxHp }),
-      null
-    );
+  private markBlockChanged(id: number): void {
+    if (this.changedGen === 0) {
+      this.changedGen = 1;
+      this.changedCount = 0;
+    }
+    if (this.changedStamp[id] !== this.changedGen) {
+      this.changedStamp[id] = this.changedGen;
+      if (this.changedCount < this.changedBlocks.length) {
+        this.changedBlocks[this.changedCount++] = id;
+      }
+    }
+  }
+
+  private flushBlockUpdates(): void {
+    if (this.changedCount === 0) return;
+    if (this.humanCount > 0) {
+      const defs = getArenaData().destructibles;
+      if (this.changedCount === 1) {
+        const id = this.changedBlocks[0];
+        const broken = this.blockBroken[id] !== 0;
+        const maxHp = defs[id].maxHp;
+        this.broadcast(
+          encodeBlockUpdate({
+            blockId: id,
+            hp: this.blockHp[id],
+            broken,
+            regenPct: broken ? 0 : this.blockHp[id] / maxHp,
+          }),
+          null
+        );
+      } else {
+        const updates: BlockUpdateMsg[] = new Array(this.changedCount);
+        for (let i = 0; i < this.changedCount; i++) {
+          const id = this.changedBlocks[i];
+          const broken = this.blockBroken[id] !== 0;
+          const maxHp = defs[id].maxHp;
+          updates[i] = {
+            blockId: id,
+            hp: this.blockHp[id],
+            broken,
+            regenPct: broken ? 0 : this.blockHp[id] / maxHp,
+          };
+        }
+        this.broadcast(encodeBlocksBatch(updates), null);
+      }
+    }
+    this.changedCount = 0;
+    this.changedGen = (this.changedGen + 1) >>> 0;
+    if (this.changedGen === 0) {
+      this.changedStamp.fill(0);
+      this.changedGen = 1;
+    }
   }
 
   private damageBlock(id: number, amount: number, attacker: Actor | null, now: number): void {
@@ -1265,7 +1318,7 @@ export class PixelSlashServer {
     const hp = this.blockHp[id] - Math.round(amount);
     if (hp > 0) {
       this.blockHp[id] = hp;
-      this.broadcastBlock(id);
+      this.markBlockChanged(id);
       return;
     }
     this.explosionGen = (this.explosionGen + 1) >>> 0 || 1;
@@ -1294,7 +1347,7 @@ export class PixelSlashServer {
         const nhp = this.blockHp[j] - CORE_EXPLOSION_DAMAGE;
         if (nhp > 0) {
           this.blockHp[j] = nhp;
-          this.broadcastBlock(j);
+          this.markBlockChanged(j);
         } else if (this.breakBlock(j, now) && qTail < this.explosionQueue.length) {
           this.explosionQueue[qTail++] = j;
         }
@@ -1311,7 +1364,7 @@ export class PixelSlashServer {
       this.regenQueue[(this.regenHead + this.regenSize) % this.regenQueue.length] = id;
       this.regenSize++;
     }
-    this.broadcastBlock(id);
+    this.markBlockChanged(id);
     if (getArenaData().destructibles[id].kind === 'core' && this.explodedStamp[id] !== this.explosionGen) {
       this.explodedStamp[id] = this.explosionGen;
       return true;
@@ -1360,8 +1413,9 @@ export class PixelSlashServer {
       if (!this.blockBroken[id]) continue;
       this.blockBroken[id] = 0;
       this.blockHp[id] = arena.destructibles[id].maxHp;
-      this.broadcastBlock(id);
+      this.markBlockChanged(id);
     }
+    this.flushBlockUpdates();
   }
 
   // -------------------------------------------------------------------------

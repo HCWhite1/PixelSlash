@@ -11,15 +11,15 @@ Ultra-optimized browser multiplayer 3D pixel-art parkour & slash FPS arena engin
   - **Dash → Slide** (`DASH-SLIDE!`), **Slide → Jump** (`SLIDE-HOP!`), **Quake Air-Strafe**
   - **Wallrun & Wall-Kick** along neon holographic billboards (ground & high-sky tiers)
   - **Slam-Bounce** (Jump or Slide right after landing a Meteor Slam to convert vertical impact into horizontal velocity)
-  - **Geometry Dash Intangible Air Orbs**: Mid-air `Jump` (yellow), `Dash` (cyan), and `Sky Boost` (magenta) orbs let you chain aerial combos up to the sky platforms.
+  - **Geometry Dash Intangible Air Orbs**: Mid-air `Jump` (yellow), `Dash` (cyan), and `Sky Boost` (magenta) orbs with generous `5.4m` trigger reach let you chain aerial combos up to the sky platforms.
 - **Hybrid PixelSlash & 3D Flash Combat**:
-  - **Left Click (`LMB`)**: 3-hit diagonal + X-cross 3D pixel slash combo (scales damage & reach with speed)
-  - **Right Click (`RMB`)**: Tap for rapid Flash Wave, hold to charge a piercing Hyper Flash Wave
+  - **Left Click (`LMB`)**: 3-hit diagonal + X-cross 3D pixel slash combo (scales damage & reach with speed; carves crisp small bites out of voxel walls & crates)
+  - **Right Click (`RMB`)**: Tap for rapid Flash Wave, hold to charge a piercing Hyper Flash Wave (blasts deep tunnels straight through solid voxel walls & pillars)
   - **Scroll Wheel UP** *(or `Q`)*: Rising Flash Uppercut (launches both you and enemies skyward)
   - **Scroll Wheel DOWN** *(or `F`)*: Mid-air **Meteor Flash Slam** AoE / grounded **360° Flash Nova**
-  - **WORLD SLASH (Map Drop)**: Grab the perturbed purple void orb in the center sky, hold **`RMB` for 5.0 seconds** with escalating laser power-up animation & audio, and unleash a colossal wall-piercing cleave across the entire arena with **anime B&W impact frames** that one-shots even shielded targets.
-- **Scenery Impact, Killstreaks & 5s Killcam**:
-  - Attacks carve glowing molten pixel scars & scorch craters onto static walls, floors, and ramps, while damaged destructible blocks glow & spark before shattering (20s regen).
+  - **WORLD SLASH (Map Drop)**: Grab the perturbed purple void orb in the center sky, hold **`RMB` for 5.0 seconds** with escalating laser power-up animation & audio, and unleash a colossal wall-piercing cleave across the entire arena with **anime B&W impact frames** that one-shots even shielded targets and obliterates every voxel structure in its corridor.
+- **True 3D Voxel Carving, Killstreaks & 5s Killcam**:
+  - Arena inner neon walls, tower columns, support pillars, perimeter guardrails, glass barriers, crates, sky-bridges, and explosive Energy Cores are built from `1.4m` **carvable voxel cubes** that chip physically, burst into 3D pixel debris, and regenerate after 20s; static surfaces emit scaled 3D tumbling pixel chips & sparks on hit.
   - **Killstreak Tiers** (`IGNITED`, `BLAZING`, `INFERNO`, `PLASMA OVERDRIVE`) grant stacking speed, damage, cooldown reduction, bonus dashes, kill-heal, and 3D flame/plasma trails.
   - **5-Second Killcam Replay** (with 0.5x slow-mo fatal hit) on PvP eliminations, and quick 1.8s respawn on void falls.
 - **Cyberpunk Night City Destructible Arena**: Multi-tier rooftop playground with ramps, jump pads, **Shield (`+150 HP` up to `250`)** crystals, sky platforms, destructible sky-bridges, glass barriers, and chain-exploding Energy Cores.
